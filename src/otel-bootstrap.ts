@@ -27,6 +27,7 @@ import type {
 } from "@opentelemetry/sdk-trace-base";
 import { ATTR_SERVICE_NAME } from "@opentelemetry/semantic-conventions";
 import type { OtelPluginConfig } from "./config.js";
+import { createContentProjection, type ContentProjection } from "./telemetry-privacy.js";
 import { OPENCLAW_OTEL_PLUGIN_VERSION } from "./plugin-version.js";
 import type { MetricInstruments, OtelBootstrapResult, RuntimeMetadata } from "./service-types.js";
 import { resolveOtelUrl } from "./trace-runtime.js";
@@ -195,6 +196,7 @@ function withExportLogging<T extends { export: (items: any, callback: (result: a
     url: string;
     logger?: OtelLogger;
     tracePayloadDebug?: TracePayloadDebugOptions;
+    content?: ContentProjection;
   },
 ): T {
   const originalExport = exporter.export.bind(exporter);
@@ -226,7 +228,7 @@ function withExportLogging<T extends { export: (items: any, callback: (result: a
         } else {
           options.logger?.error?.(
             `[otel-plugin] ${options.signal} export failed${suffix}: ${
-              formatExportError(result?.error)
+              options.content?.active ? "collector request failed" : formatExportError(result?.error)
             }`,
           );
         }
@@ -236,7 +238,7 @@ function withExportLogging<T extends { export: (items: any, callback: (result: a
       const durationMs = Date.now() - startedAt;
       options.logger?.error?.(
         `[otel-plugin] ${options.signal} export failed before callback -> ${options.url} (${durationMs}ms): ${
-          formatExportError(error)
+          options.content?.active ? "collector request failed" : formatExportError(error)
         }`,
       );
       throw error;
@@ -279,7 +281,7 @@ export class RootBufferedTraceSpanProcessor implements SpanProcessor {
   private shutdownPromise: Promise<void> | undefined;
   private shuttingDown = false;
 
-  constructor(exporter: SpanExporter) {
+  constructor(exporter: SpanExporter, private readonly content = createContentProjection()) {
     this.exporter = exporter;
   }
 
@@ -298,12 +300,43 @@ export class RootBufferedTraceSpanProcessor implements SpanProcessor {
     }
 
     const state = this.bufferedByTraceId.get(traceId) ?? { spans: [] };
-    state.spans.push(span);
+    state.spans.push(this.projectSpan(span));
     this.bufferedByTraceId.set(traceId, state);
 
     if (isRootReadableSpan(span)) {
       this.exportBufferedTrace(traceId);
     }
+  }
+
+  private projectSpan(span: ReadableSpan): ReadableSpan {
+    if (!this.content.active) return span;
+    const toolStatus = span.attributes.tool_call_id !== undefined
+      && span.attributes["tool_loop_level"] === undefined;
+    const statusMessage = this.content.diagnostic(span.status.message, "status.message", toolStatus);
+    const spanContext = span.spanContext();
+    return {
+      name: span.name,
+      kind: span.kind,
+      spanContext: () => spanContext,
+      parentSpanContext: span.parentSpanContext,
+      startTime: span.startTime,
+      endTime: span.endTime,
+      duration: span.duration,
+      ended: span.ended,
+      resource: span.resource,
+      instrumentationScope: span.instrumentationScope,
+      droppedAttributesCount: span.droppedAttributesCount,
+      droppedEventsCount: span.droppedEventsCount,
+      droppedLinksCount: span.droppedLinksCount,
+      links: span.links.map((link) => link.attributes ? {
+        ...link, attributes: this.content.attributes(link.attributes),
+      } : link),
+      attributes: this.content.attributes(span.attributes),
+      status: { code: span.status.code, ...(statusMessage !== undefined ? { message: statusMessage } : {}) },
+      events: span.events.map((event) => event.attributes ? {
+        ...event, attributes: this.content.attributes(event.attributes),
+      } : event),
+    };
   }
 
   async forceFlush(): Promise<void> {
@@ -375,6 +408,7 @@ export async function startOtelBootstrap(
   logger?: OtelLogger,
 ): Promise<OtelBootstrapResult> {
 
+  const content = createContentProjection(config.privacy);
   const traceUrl = resolveOtelUrl(config.endpoint, config.tracePath);
   const metricUrl = resolveOtelUrl(config.endpoint, config.metricsPath);
   const logsUrl = resolveOtelUrl(config.endpoint, config.logsPath);
@@ -384,6 +418,7 @@ export async function startOtelBootstrap(
     ...(config.headers ? { headers: config.headers } : {}),
   }), {
     signal: "trace",
+    content,
     url: traceUrl,
     logger,
     tracePayloadDebug: {
@@ -395,6 +430,7 @@ export async function startOtelBootstrap(
     ...(config.headers ? { headers: config.headers } : {}),
   }), {
     signal: "metric",
+    content,
     url: metricUrl,
     logger,
   });
@@ -404,6 +440,7 @@ export async function startOtelBootstrap(
         ...(config.headers ? { headers: config.headers } : {}),
       }), {
         signal: "log",
+        content,
         url: logsUrl,
         logger,
       })
@@ -415,7 +452,7 @@ export async function startOtelBootstrap(
     serviceName: config.serviceName,
     resource,
     spanProcessors: [
-      new RootBufferedTraceSpanProcessor(traceExporter),
+      new RootBufferedTraceSpanProcessor(traceExporter, content),
     ],
     metricReader: new PeriodicExportingMetricReader({
       exporter: metricExporter,

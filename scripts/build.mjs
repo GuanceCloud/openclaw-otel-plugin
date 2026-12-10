@@ -23,6 +23,8 @@ await build({
   entryPoints: [
     "src/config.ts",
     "src/plugin-version.ts",
+    "src/privacy-policy.ts",
+    "src/telemetry-privacy.ts",
     "src/service.ts",
     "src/otel-bootstrap.ts",
     "src/session-store.ts",

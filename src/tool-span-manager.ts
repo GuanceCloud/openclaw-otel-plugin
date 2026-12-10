@@ -7,6 +7,7 @@ import type {
   SessionSnapshot,
   SkillCatalogEntry,
 } from "./service-types.js";
+import { createContentProjection, type ContentProjection } from "./telemetry-privacy.js";
 import {
   modelStopReasonStatus,
   addEvent,
@@ -17,8 +18,6 @@ import {
   buildGenAiClientToolMetricAttrs,
   buildSkillSpanAttrs,
   buildToolAttrs,
-  clipPreview,
-  clipValuePreview,
   collectToolSummaryValues,
   durationMsToSeconds,
   endSpanSafely,
@@ -72,6 +71,7 @@ type ChildSpanFactory = (
 };
 
 type ToolSpanManagerDeps = {
+  content?: ContentProjection;
   tracer: any;
   trace: any;
   SpanKind: any;
@@ -123,6 +123,7 @@ export type ToolSpanManager = ReturnType<typeof createToolSpanManager>;
 
 export function createToolSpanManager(deps: ToolSpanManagerDeps) {
   const {
+    content = createContentProjection(),
     tracer,
     trace,
     SpanKind,
@@ -140,6 +141,9 @@ export function createToolSpanManager(deps: ToolSpanManagerDeps) {
     ensureRuntimeLifecycleSpans,
     emitModelTurnDebugLog,
   } = deps;
+
+  const toolAttrs: typeof buildToolAttrs = (name, callId, options) =>
+    buildToolAttrs(name, callId, { ...options, previewLimit: content.previewLimit });
 
   const getActiveSkillCtx = (run: ActiveRunSpan | undefined) => {
     if (!run?.activeSkillName) {
@@ -512,7 +516,7 @@ export function createToolSpanManager(deps: ToolSpanManagerDeps) {
       const merged = mergeToolIdentity(existing);
       existing.span.setAttributes(traceAttrs({
         ...buildSessionSpanAttrs(evt),
-        ...buildToolAttrs(existing.name, normalizedToolCallId, {
+        ...toolAttrs(existing.name, normalizedToolCallId, {
           skillName: existing.skillName,
           skill: existing.skillMetadata,
           skillCallId: existing.skillName ? normalizedToolCallId : undefined,
@@ -566,7 +570,7 @@ export function createToolSpanManager(deps: ToolSpanManagerDeps) {
         kind: SpanKind.CLIENT,
         attributes: traceAttrs({
           ...buildSessionSpanAttrs(evt),
-          ...buildToolAttrs(spanToolName, normalizedToolCallId, {
+          ...toolAttrs(spanToolName, normalizedToolCallId, {
             skillName,
             skill: skillMetadata,
             skillCallId: skillName ? normalizedToolCallId : undefined,
@@ -610,7 +614,7 @@ export function createToolSpanManager(deps: ToolSpanManagerDeps) {
     if (!tool) {
       return;
     }
-    const preview = clipValuePreview(partialResult);
+    const preview = content.valuePreview(partialResult);
     const merged = mergeToolIdentity(tool, { partialResult });
     tool.argKeys = merged.argKeys;
     tool.target = merged.target;
@@ -622,7 +626,7 @@ export function createToolSpanManager(deps: ToolSpanManagerDeps) {
     if (preview) {
       tool.span.setAttributes(traceAttrs({
         ...buildSessionSpanAttrs(evt),
-        ...buildToolAttrs(tool.name, tool.toolCallId, {
+        ...toolAttrs(tool.name, tool.toolCallId, {
           skillName: tool.skillName,
           skill: tool.skillMetadata,
           skillCallId: tool.skillName ? tool.toolCallId : undefined,
@@ -671,7 +675,7 @@ export function createToolSpanManager(deps: ToolSpanManagerDeps) {
     if (!tool || !run) {
       return;
     }
-    const resultPreview = clipValuePreview(payload?.result);
+    const resultPreview = content.valuePreview(payload?.result);
     const isError = payload?.isError === true;
     const merged = mergeToolIdentity(tool, {
       meta: payload?.meta,
@@ -692,7 +696,7 @@ export function createToolSpanManager(deps: ToolSpanManagerDeps) {
     tool.hasError = isError;
     tool.span.setAttributes(traceAttrs({
       ...buildSessionSpanAttrs(evt),
-      ...buildToolAttrs(tool.name, tool.toolCallId, {
+      ...toolAttrs(tool.name, tool.toolCallId, {
         skillName: tool.skillName,
         skill: tool.skillMetadata,
         skillCallId: tool.skillName ? tool.toolCallId : undefined,
@@ -864,7 +868,7 @@ export function createToolSpanManager(deps: ToolSpanManagerDeps) {
     for (const [offset, turn] of pendingTurns.entries()) {
       const index = replayStartIndex + offset;
       const isLastTurn = index === turns.length - 1;
-      const outputPreview = turn.outputPreview ?? (isLastTurn ? clipPreview(snapshot?.lastAssistantText) : undefined);
+      const outputPreview = turn.outputPreview ?? (!content.active && isLastTurn ? content.snapshotAssistant(snapshot) : undefined);
       const outputKind = turn.outputKind ?? (outputPreview ? "text" : undefined);
       const rawStartTs = typeof turn.startedAt === "number" ? turn.startedAt : replayStartTs;
       const rawEndTs = typeof turn.endedAt === "number" ? turn.endedAt : rawStartTs + 1;
@@ -898,6 +902,7 @@ export function createToolSpanManager(deps: ToolSpanManagerDeps) {
           kind: SpanKind.CLIENT,
           attributes: traceAttrs(enrichWithTranscript(evt.sessionKey, {
             ...buildSessionSpanAttrs(evt),
+            __suppress_session_input_preview: content.active,
             __suppress_session_output_preview: true,
             __suppress_session_output_summary: true,
             session_update_time: endTs,
@@ -907,7 +912,7 @@ export function createToolSpanManager(deps: ToolSpanManagerDeps) {
             "openclaw.input.preview": turn.inputPreview,
             "openclaw.output.preview": outputPreview,
             "openclaw.output.kind": outputKind,
-            output_summary: clipPreview(turn.thinking?.trim()),
+            output_summary: content.active ? turn.thinkingPreview : content.clip(turn.thinking?.trim()),
             output_text_length: turn.thinking?.length,
             "openclaw.provider": turn.provider ?? snapshot?.lastProvider,
             "openclaw.model": turn.model ?? snapshot?.lastModel,
@@ -954,7 +959,7 @@ export function createToolSpanManager(deps: ToolSpanManagerDeps) {
       run.modelStartTs = startTs;
       run.modelEndTs = endTs;
       run.orchestrationCursorTs = endTs;
-      if ((run.transcriptAssistantTurnsEmitted ?? 0) <= index && outputPreview) {
+      if ((run.transcriptAssistantTurnsEmitted ?? 0) <= index && (outputPreview || (content.active && outputKind))) {
         const assistantStartTs = Math.max(endTs, startTs + 1);
         const assistantEndTs = assistantStartTs + MIN_VISIBLE_CHILD_MS;
         const assistantSpan = tracer.startSpan(
@@ -1004,7 +1009,7 @@ export function createToolSpanManager(deps: ToolSpanManagerDeps) {
         input_preview: turn.inputPreview,
         output_preview: outputPreview,
         output_kind: outputKind,
-        thinking_summary: clipPreview(turn.thinking?.trim()),
+        thinking_summary: content.active ? turn.thinkingPreview : content.clip(turn.thinking?.trim()),
       });
     }
 
@@ -1055,6 +1060,12 @@ export function createToolSpanManager(deps: ToolSpanManagerDeps) {
     const minStartTs = Math.min(run.mainStartTs + MIN_VISIBLE_CHILD_MS * 2, modelEndTs - 1);
     const startTs = Math.max(modelEndTs - totalDuration, minStartTs);
     const lastTurn = snapshot.lastRunAssistantTurns?.at(-1);
+    const inputPreview = content.active
+      ? lastTurn ? lastTurn.inputPreview : content.user(snapshot.lastUserText)
+      : lastTurn?.inputPreview ?? snapshot.lastUserText;
+    const outputPreview = content.active && lastTurn ? lastTurn.outputPreview
+      : lastTurn?.outputPreview ?? content.snapshotAssistant(snapshot);
+    const thinkingPreview = content.active && lastTurn ? lastTurn.thinkingPreview : content.snapshotReasoning(snapshot);
     emitRuntimeOrchestrationSpan(
       evt,
       run.mainStartTs,
@@ -1075,13 +1086,14 @@ export function createToolSpanManager(deps: ToolSpanManagerDeps) {
           ...buildSessionSpanAttrs(evt),
           __suppress_session_output_preview: true,
           __suppress_session_output_summary: true,
+          __suppress_session_input_preview: content.active,
           session_update_time: modelEndTs,
           turn_index: lastTurn ? snapshot.lastRunAssistantTurns?.length : undefined,
           "span.kind": "model",
-          "openclaw.input.preview": lastTurn?.inputPreview ?? snapshot.lastUserText,
-          "openclaw.output.preview": lastTurn?.outputPreview ?? clipPreview(snapshot.lastAssistantText),
+          "openclaw.input.preview": inputPreview,
+          "openclaw.output.preview": outputPreview,
           "openclaw.output.kind": lastTurn?.outputKind ?? (snapshot.lastAssistantText ? "text" : undefined),
-          output_summary: clipPreview(snapshot.lastAssistantThinking?.trim()),
+          output_summary: thinkingPreview,
           output_text_length: snapshot.lastAssistantThinking?.length,
           "openclaw.provider": snapshot.lastProvider,
           "openclaw.model": snapshot.lastModel,
@@ -1130,10 +1142,10 @@ export function createToolSpanManager(deps: ToolSpanManagerDeps) {
       start_ts: startTs,
       end_ts: modelEndTs,
       duration_ms: Math.max(modelEndTs - startTs, 1),
-      input_preview: lastTurn?.inputPreview ?? snapshot.lastUserText,
-      output_preview: lastTurn?.outputPreview ?? clipPreview(snapshot.lastAssistantText),
+      input_preview: inputPreview,
+      output_preview: outputPreview,
       output_kind: lastTurn?.outputKind ?? (snapshot.lastAssistantText ? "text" : undefined),
-      thinking_summary: clipPreview(snapshot.lastAssistantThinking?.trim()),
+      thinking_summary: thinkingPreview,
     });
   };
 
@@ -1176,9 +1188,9 @@ export function createToolSpanManager(deps: ToolSpanManagerDeps) {
           name: toolCall.name,
           toolCallId: toolCall.callId,
           phase: "start",
-          args: toolCall.args,
+          args: content.active ? toolCall.projection?.args : toolCall.args,
         },
-      });
+      }, content.active);
       if (toolCall.result === undefined && toolCall.isError !== true) {
         continue;
       }
@@ -1193,16 +1205,16 @@ export function createToolSpanManager(deps: ToolSpanManagerDeps) {
           name: toolCall.name,
           toolCallId: toolCall.callId,
           phase: "result",
-          result: toolCall.result,
-          meta: toolCall.meta,
+          result: content.active ? toolCall.projection?.result : toolCall.result,
+          meta: content.active ? toolCall.projection?.meta : toolCall.meta,
           isError: toolCall.isError === true,
         },
-      });
+      }, content.active);
       emittedToolCallIds.add(toolCall.callId);
     }
   };
 
-  const handleAgentEvent = (evt: any) => {
+  const handleAgentEvent = (evt: any, projected = false) => {
     const sessionKey = typeof evt?.sessionKey === "string" ? evt.sessionKey : undefined;
     const sessionId = typeof evt?.sessionId === "string" ? evt.sessionId : undefined;
     const runId = typeof evt?.runId === "string" ? evt.runId : undefined;
@@ -1218,7 +1230,7 @@ export function createToolSpanManager(deps: ToolSpanManagerDeps) {
         const run = getRun({ sessionKey, sessionId, runId }, false);
         const root = getRoot({ sessionKey, sessionId, runId }, false);
         const attrs = traceAttrs({
-          "openclaw.output.preview": clipPreview(text),
+          "openclaw.output.preview": content.assistant(text),
         });
         run?.span.setAttributes(attrs);
         root?.span.setAttributes(attrs);
@@ -1240,12 +1252,11 @@ export function createToolSpanManager(deps: ToolSpanManagerDeps) {
       observedToolCallIds.add(toolCallId);
     }
     run.usedToolNames.add(toolName);
-    const summary = collectToolSummaryValues(toolName, {
-      args: evt.data.args,
-      meta: evt.data.meta,
-      result: evt.data.result,
-      partialResult: evt.data.partialResult,
-    });
+    const args = projected ? evt.data.args : content.toolArgs(evt.data.args);
+    const meta = projected ? evt.data.meta : content.toolResult(evt.data.meta);
+    const result = projected ? evt.data.result : content.toolResult(evt.data.result);
+    const partialResult = content.toolResult(evt.data.partialResult);
+    const summary = collectToolSummaryValues(toolName, { args, meta, result, partialResult });
     const skillName = resolveSkillName(
       { sessionKey, sessionId, ts: evt.ts ?? Date.now() },
       toolName,
@@ -1263,8 +1274,8 @@ export function createToolSpanManager(deps: ToolSpanManagerDeps) {
     const toolEvt = { sessionKey, sessionId, runId, channel, ts: evt.ts ?? Date.now() };
     if (evt.data.phase === "start") {
       ensureToolSpan(toolEvt, toolName, toolCallId, {
-        ...buildToolAttrs(toolName, toolCallId, {
-          args: evt.data.args,
+        ...toolAttrs(toolName, toolCallId, {
+          args,
           phase: "start",
           skillName,
           skill: resolveSkillMetadata(toolEvt, skillName, {
@@ -1277,19 +1288,19 @@ export function createToolSpanManager(deps: ToolSpanManagerDeps) {
       return;
     }
     if (evt.data.phase === "update") {
-      updateToolSpan(toolEvt, toolName, toolCallId, evt.data.partialResult);
+      updateToolSpan(toolEvt, toolName, toolCallId, partialResult);
       return;
     }
     if (evt.data.phase === "result") {
       endToolSpan(toolEvt, toolName, toolCallId, {
-        result: evt.data.result,
-        meta: evt.data.meta,
+        result,
+        meta,
         isError: evt.data.isError === true,
       });
       return;
     }
     ensureToolSpan(toolEvt, toolName, toolCallId, {
-      ...buildToolAttrs(toolName, toolCallId, {
+      ...toolAttrs(toolName, toolCallId, {
         phase: String(evt.data.phase ?? "unknown"),
         skillName,
         skill: resolveSkillMetadata(toolEvt, skillName, {
@@ -1304,7 +1315,7 @@ export function createToolSpanManager(deps: ToolSpanManagerDeps) {
   const finalizeToolAndSkillSpans = (current: ActiveRunSpan, endTime?: Date) => {
     for (const tool of current.toolSpans.values()) {
       tool.span.setAttributes(traceAttrs({
-        ...buildToolAttrs(tool.name, tool.toolCallId, {
+        ...toolAttrs(tool.name, tool.toolCallId, {
           skillName: tool.skillName,
           skill: tool.skillMetadata,
           skillCallId: tool.skillName ? tool.toolCallId : undefined,

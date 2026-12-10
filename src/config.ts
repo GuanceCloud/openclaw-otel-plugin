@@ -1,5 +1,9 @@
+import { resolvePrivacyPolicy, type PrivacyPolicy } from "./privacy-policy.js";
+
 export type OtelPluginConfig = {
   enabled: boolean;
+  privacy: PrivacyPolicy;
+  captureContent: "none" | "preview" | "full";
   endpoint: string;
   tracePath: string;
   metricsPath: string;
@@ -153,6 +157,8 @@ export function resolveOtelPluginConfig(rawConfig: unknown): OtelPluginConfig {
   const raw = asRecord(rawConfig) ?? {};
   return {
     enabled: raw.enabled !== false,
+    privacy: resolvePrivacyPolicy(raw.privacy, raw.captureContent),
+    captureContent: raw.captureContent === "none" || raw.captureContent === "full" ? raw.captureContent : "preview",
     endpoint: normalizeEndpoint(typeof raw.endpoint === "string" ? raw.endpoint : undefined),
     tracePath: normalizeSignalPath(typeof raw.tracePath === "string" ? raw.tracePath : undefined, DEFAULT_TRACE_PATH),
     metricsPath: normalizeSignalPath(

@@ -99,3 +99,30 @@ test("a mismatched GitHub checksum leaves the existing plugin and configuration 
     assert.deepEqual(fs.readFileSync(f.config), f.initial);
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
+
+test("upgrading a packaged plugin retains its privacy policy and capture mode", () => {
+  const f = fixture();
+  try {
+    const original = f.run(f.env.FIXTURE_ARCHIVE, {}, false, true);
+    assert.equal(original.status, 0, original.stdout + original.stderr);
+    const installedManifest = path.join(f.installed, "package.json");
+    const previous = JSON.parse(fs.readFileSync(installedManifest));
+    fs.writeFileSync(installedManifest, JSON.stringify({ ...previous, version: "0.8.0" }));
+    const config = JSON.parse(fs.readFileSync(f.config));
+    const plugin = config.plugins.entries["openclaw-otel-plugin"].config;
+    plugin.captureContent = "none";
+    plugin.privacy = {
+      defaults: { rules: [{ id: "email-address", enabled: true }] },
+      agents: { openclaw: { categories: { toolArguments: false } } },
+    };
+    fs.writeFileSync(f.config, JSON.stringify(config));
+    const upgraded = f.run(f.env.FIXTURE_ARCHIVE, {}, true, true);
+    assert.equal(upgraded.status, 0, upgraded.stdout + upgraded.stderr);
+    assert.equal(JSON.parse(fs.readFileSync(installedManifest)).version, version);
+    const result = JSON.parse(fs.readFileSync(f.config)).plugins.entries["openclaw-otel-plugin"].config;
+    assert.equal(result.captureContent, "none");
+    assert.deepEqual(result.privacy, plugin.privacy);
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});

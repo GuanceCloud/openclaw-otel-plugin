@@ -14,9 +14,8 @@ import type {
   TranscriptAssistantTurn,
   TranscriptToolCall,
 } from "./service-types.js";
+import { createContentProjection } from "./telemetry-privacy.js";
 import {
-  clipPreview,
-  clipValuePreview,
   buildSkillCatalogEntry,
   extractContentText,
   extractFrontmatter,
@@ -659,7 +658,10 @@ function readTrajectoryMtimeMs(sessionFile: string): number | undefined {
   }
 }
 
-export function createSessionSnapshotStore(stateDir: string): SessionSnapshotStore {
+export function createSessionSnapshotStore(
+  stateDir: string,
+  content = createContentProjection(),
+): SessionSnapshotStore {
   const transcriptSnapshotBySession = new Map<string, SessionSnapshot>();
   const latestAssistantTextBySession = new Map<string, { text: string; userTs?: number }>();
   const sessionFileBySessionKey = new Map<string, string>();
@@ -974,11 +976,11 @@ export function createSessionSnapshotStore(stateDir: string): SessionSnapshotSto
           currentRunAssistantTurns.length = 0;
           currentRunInputMessages.length = 0;
           currentRunCursorTs = lastUserTs;
-          currentRunInputPreview = normalizeUserInputPreview(userText);
-          if (currentRunInputPreview) {
+          currentRunInputPreview = content.user(userText);
+          if (normalizeUserInputPreview(userText)) {
             currentRunInputMessages.push({
               role: "user",
-              parts: [{ type: "text", content: currentRunInputPreview }],
+              parts: currentRunInputPreview ? [{ type: "text", content: currentRunInputPreview }] : [],
             });
           }
           currentRunCacheReadRaw = undefined;
@@ -989,7 +991,7 @@ export function createSessionSnapshotStore(stateDir: string): SessionSnapshotSto
           const assistantText = extractContentText(message.content, "text");
           const assistantThinking = extractContentText(message.content, "thinking");
           const turnToolCallNames: string[] = [];
-          const turnToolCalls: Array<Pick<TranscriptToolCall, "callId" | "name" | "args">> = [];
+          const turnToolCalls: NonNullable<TranscriptAssistantTurn["toolCalls"]> = [];
           const startedAt = resolveEnvelopeTimestamp(line.timestamp, message.timestamp);
           lastAssistantText = assistantText ?? lastAssistantText;
           lastAssistantThinking = assistantThinking ?? lastAssistantThinking;
@@ -1024,42 +1026,69 @@ export function createSessionSnapshotStore(stateDir: string): SessionSnapshotSto
                 args,
                 result: existing?.result,
                 meta: existing?.meta,
+                projection: existing?.projection,
                 isError: existing?.isError,
                 startedAt: existing?.startedAt ?? startedAt,
                 endedAt: existing?.endedAt,
               });
-              const skillName = inferSkillNameFromToolIdentity(
-                toolName,
-                extractToolTarget(toolName, args, undefined),
-                typeof args === "object" && args !== null && typeof (args as Record<string, unknown>).command === "string"
-                  ? (args as Record<string, unknown>).command as string
-                  : undefined,
-              );
-              if (skillName) {
-                currentRunInvokedSkillNames.add(skillName);
-                currentRunToolCallSkillNamesById[toolCallId] = skillName;
-              }
             }
           }
-          const outputPreview = assistantText
-            ? clipValuePreview(assistantText)
-            : summarizeToolCallOutput(turnToolCallNames);
+          const nextInputIndex = currentRunInputMessages.length;
+          const inputHistoryPath = `gen_ai.input.messages.${nextInputIndex}.parts`;
+          const outputPath = "gen_ai.output.messages.0.parts";
           const outputParts: Array<Record<string, unknown>> = [];
+          let partIndex = 0;
+          let outputPreview: string | undefined;
           if (assistantText) {
-            outputParts.push({ type: "text", content: outputPreview ?? assistantText });
+            outputPreview = content.valuePreview(content.text(assistantText, "assistantOutput", `${outputPath}.${partIndex}.content`, [
+              `${inputHistoryPath}.${partIndex}.content`, "output_preview",
+            ]));
+            if (outputPreview) outputParts.push({ type: "text", content: outputPreview });
+            partIndex++;
+          } else {
+            outputPreview = content.previewFragment(summarizeToolCallOutput(turnToolCallNames), "assistantOutput");
           }
           for (const toolCall of turnToolCalls) {
+            const safeArgs = content.toolArgs(toolCall.args, [
+              `${outputPath}.${partIndex}.arguments`, `${inputHistoryPath}.${partIndex}.arguments`,
+            ]);
+            const argumentsPreview = content.valuePreview(safeArgs);
+            // Keep a catalogued skill's identity even when the argument that
+            // selected it is filtered. For uncatalogued names use safe input.
+            const skillFrom = (args: unknown) => inferSkillNameFromToolIdentity(
+              toolCall.name,
+              extractToolTarget(toolCall.name, args, undefined),
+              args && typeof args === "object" && typeof (args as Record<string, unknown>).command === "string"
+                ? (args as { command: string }).command : undefined,
+            );
+            const rawSkillName = skillFrom(toolCall.args);
+            const knownSkill = rawSkillName && sessionSkillsBySessionKey.get(sessionKey)?.some((skill) =>
+              skill.name === rawSkillName || skill.aliases.includes(rawSkillName));
+            const skillName = (knownSkill || !content.active) ? rawSkillName
+              : skillFrom(safeArgs);
+            if (skillName) {
+              currentRunInvokedSkillNames.add(skillName);
+              currentRunToolCallSkillNamesById[toolCall.callId] = skillName;
+            }
+            if (content.active) {
+              const stored = currentRunToolCalls.get(toolCall.callId)!;
+              stored.projection = { ...stored.projection, args: safeArgs };
+              toolCall.argsPreview = argumentsPreview;
+            }
             outputParts.push({
               type: "tool_call",
               id: toolCall.callId,
               name: toolCall.name,
-              arguments: clipValuePreview(toolCall.args) ?? "",
+              ...(content.active ? { arguments: argumentsPreview } : { arguments: argumentsPreview ?? "" }),
             });
+            partIndex++;
           }
-          if (assistantThinking) {
-            outputParts.push({ type: "reasoning", content: clipValuePreview(assistantThinking) ?? assistantThinking });
-          }
-          const inputMessages = stringifyTranscriptMessages(currentRunInputMessages);
+          const thinking = content.valuePreview(content.text(assistantThinking, "assistantOutput", `${outputPath}.${partIndex}.content`, [
+            `${inputHistoryPath}.${partIndex}.content`, "output_summary", "thinking_summary",
+          ]));
+          if (thinking) outputParts.push({ type: "reasoning", content: thinking });
+          const inputMessages = stringifyTranscriptMessages(currentRunInputMessages.filter((message) =>
+            (message.parts as unknown[]).length > 0));
           const outputMessages = outputParts.length > 0
             ? stringifyTranscriptMessages([{
               role: "assistant",
@@ -1125,13 +1154,14 @@ export function createSessionSnapshotStore(stateDir: string): SessionSnapshotSto
             inputPreview: currentRunInputPreview,
             inputMessages,
             thinking: assistantThinking,
+            ...(content.active ? { thinkingPreview: thinking } : {}),
             text: assistantText,
             outputPreview,
             outputMessages,
             outputKind: assistantText ? "text" : turnToolCallNames.length > 0 ? "tool_call" : undefined,
             ...(turnToolCalls.length > 0 ? { toolCalls: turnToolCalls } : {}),
           });
-          if (outputParts.length > 0) {
+          if (assistantText || turnToolCalls.length || assistantThinking) {
             currentRunInputMessages.push({
               role: "assistant",
               parts: outputParts,
@@ -1178,33 +1208,42 @@ export function createSessionSnapshotStore(stateDir: string): SessionSnapshotSto
             continue;
           }
           const existing = currentRunToolCalls.get(toolCallId);
+          const historyPath = `gen_ai.input.messages.${currentRunInputMessages.length}.parts.0.content`;
+          const rawResult = message.details ?? extractContentText(message.content, "text");
+          const safeResult = content.toolResult(rawResult, [historyPath]);
           currentRunToolCalls.set(toolCallId, {
             callId: toolCallId,
             name: toolName,
             args: existing?.args,
-            result: message.details ?? extractContentText(message.content, "text"),
+            result: rawResult,
             meta: message.details,
+            ...(content.active ? { projection: {
+              ...existing?.projection,
+              result: safeResult,
+              meta: content.toolResult(message.details, [historyPath]),
+            } } : {}),
             isError: message.isError === true,
             startedAt: existing?.startedAt,
             endedAt: resolveEnvelopeTimestamp(line.timestamp, message.timestamp),
           });
           currentRunCursorTs = resolveEnvelopeTimestamp(line.timestamp, message.timestamp) ?? currentRunCursorTs;
-          const resultPreview = clipValuePreview(message.details ?? extractContentText(message.content, "text"));
-          const argsPreview = clipValuePreview(existing?.args);
-          currentRunInputPreview = clipPreview([
+          const resultPreview = content.valuePreview(safeResult);
+          const argsPreview = content.valuePreview(content.active ? existing?.projection?.args : existing?.args);
+          currentRunInputPreview = content.clip([
             currentRunInputPreview,
-            argsPreview ? `${toolName}(${argsPreview})` : toolName,
-            resultPreview ? `${toolName} result: ${resultPreview}` : undefined,
+            content.previewFragment(argsPreview ? `${toolName}(${argsPreview})`
+              : content.allows("toolArguments") ? toolName : undefined, "toolArguments"),
+            content.previewFragment(resultPreview ? `${toolName} result: ${resultPreview}` : undefined, "toolResults"),
           ].filter((value): value is string => Boolean(value)).join("\n"));
-          if (resultPreview) {
+          if (rawResult !== undefined) {
             currentRunInputMessages.push({
               role: "tool",
-              parts: [{
+              parts: resultPreview ? [{
                 type: "tool_call_result",
                 id: toolCallId,
                 name: toolName,
                 content: resultPreview,
-              }],
+              }] : [],
             });
           }
         }

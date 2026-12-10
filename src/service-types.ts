@@ -171,6 +171,7 @@ export type TranscriptToolCall = {
   args?: unknown;
   result?: unknown;
   meta?: unknown;
+  projection?: { args?: unknown; result?: unknown; meta?: unknown };
   isError?: boolean;
   startedAt?: number;
   endedAt?: number;
@@ -193,11 +194,12 @@ export type TranscriptAssistantTurn = {
   inputPreview?: string;
   inputMessages?: string;
   thinking?: string;
+  thinkingPreview?: string;
   text?: string;
   outputPreview?: string;
   outputMessages?: string;
   outputKind?: string;
-  toolCalls?: Array<Pick<TranscriptToolCall, "callId" | "name" | "args">>;
+  toolCalls?: Array<Pick<TranscriptToolCall, "callId" | "name" | "args"> & { argsPreview?: string }>;
 };
 
 export type SessionSnapshot = {

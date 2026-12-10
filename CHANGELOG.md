@@ -2,6 +2,11 @@
 
 Current work is recorded by calendar day. Historical entries before the current day are backfilled by week.
 
+## 2026-12-10
+
+- Add OpenClaw telemetry privacy configuration for live events, transcript and trajectory replay, traces, and diagnostic logs. Filter structured content before generating previews and later model inputs, while retaining telemetry metadata and metrics when a policy is invalid.
+- Apply scoped text rules to JSON-formatted tool fields alongside rules for their structured children, before exporting tool previews and later model inputs.
+
 ## 2026-11-23 (unreleased)
 
 - Classify reserved hidden `internal-session-effects` identities as internal requests, with a specific `skill_workshop_review` category for autonomous Skill Workshop reviews, even when their transcript is unavailable. Keep their real model-call durations and token usage without presenting them as user conversations.
