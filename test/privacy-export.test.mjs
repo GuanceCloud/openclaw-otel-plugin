@@ -18,6 +18,7 @@ const thinking = "FIXTURE_REASONING_OUTPUT";
 const command = "FIXTURE_COMMAND";
 const nestedArg = "FIXTURE_NESTED_ARG";
 const nestedResult = "FIXTURE_NESTED_RESULT";
+const resultChild = "FIXTURE_RESULT_CHILD";
 const attachment = "FIXTURE_ATTACHMENT";
 const diagnostics = "FIXTURE_DIAGNOSTIC_ERROR";
 const system = "FIXTURE_SYSTEM_INSTRUCTIONS";
@@ -30,7 +31,7 @@ const oldCredential = "Bearer SYNTHETICBASELINE";
 const metadata = "fixture-session";
 
 const allContent = [
-  user, assistant, thinking, command, nestedArg, nestedResult, attachment, diagnostics, partial, system,
+  user, assistant, thinking, command, nestedArg, nestedResult, resultChild, attachment, diagnostics, partial, system,
   phone, email, ipv4, jwt, oldCredential,
 ];
 const categories = {
@@ -42,7 +43,9 @@ const privacy = {
     rules: [
       { id: "fixture-command", fieldPath: "gen_ai.tool.call.arguments.command", action: "replace", replacement: "shared" },
       { id: "fixture-args", fieldPath: "gen_ai.tool.call.arguments.customer.secret", action: "drop" },
-      { id: "fixture-result", fieldPath: "gen_ai.tool.call.result.content.0.text", action: "replace", replacement: "FILTERED_RESULT" },
+      { id: "fixture-result", fieldPath: "gen_ai.tool.call.result.content.0.text", pattern: nestedResult,
+        action: "replace", replacement: "FILTERED_RESULT" },
+      { id: "fixture-result-child", fieldPath: "gen_ai.tool.call.result.content.0.text.hidden", action: "drop" },
       { id: "fixture-diagnostic", pattern: diagnostics, action: "replace", replacement: "FILTERED_DIAGNOSTIC" },
       { id: "fixture-partial", pattern: partial, action: "drop" },
       { id: "phone-number", enabled: true },
@@ -88,7 +91,7 @@ if (!mode) {
         if (scenario === "legacy") {
           for (const sentinel of allContent) assert.ok(wire.includes(sentinel), `missing legacy ${sentinel}`);
         } else if (scenario === "categories") {
-          for (const sentinel of [user, command, nestedArg, nestedResult, attachment, diagnostics, partial]) {
+          for (const sentinel of [user, command, nestedArg, nestedResult, resultChild, attachment, diagnostics, partial]) {
             assert.ok(!wire.includes(sentinel), `category leaked ${sentinel}`);
           }
           for (const sentinel of [assistant, thinking]) assert.ok(wire.includes(sentinel), sentinel);
@@ -106,13 +109,17 @@ if (!mode) {
           assert.ok(wire.includes(user) && wire.includes(assistant));
           assert.ok(wire.includes("trajectory"));
         } else if (scenario === "replace" || scenario === "replay") {
-          for (const sentinel of [command, nestedArg, nestedResult, attachment, diagnostics, partial, phone, ipv4, jwt, oldCredential]) {
+          for (const sentinel of [command, nestedArg, nestedResult, resultChild, attachment, diagnostics, partial, phone, ipv4, jwt, oldCredential]) {
             assert.ok(!wire.includes(sentinel), `rule leaked ${sentinel}`);
           }
           for (const sentinel of [user, assistant, email, "FILTERED_COMMAND", "FILTERED_RESULT", "FILTERED_DIAGNOSTIC"]) {
             assert.ok(wire.includes(sentinel), `rule omitted ${sentinel}`);
           }
           const attrs = (span) => Object.fromEntries(span.attributes.map(({ key, value }) => [key, value.stringValue]));
+          const tool = attrs(spans.find((span) => span.name === "tool:exec"));
+          for (const key of ["gen_ai.tool.call.result", "tool_result_preview"]) {
+            assert.deepEqual(JSON.parse(JSON.parse(tool[key]).content[0].text), { value: "FILTERED_RESULT" }, key);
+          }
           const llm = spans.filter((span) => span.name === "llm").map(attrs);
           const laterInput = llm.find((attr) => attr["gen_ai.input.messages"]?.includes("FILTERED_RESULT"));
           assert.ok(laterInput, JSON.stringify(llm));
@@ -241,7 +248,7 @@ if (!mode) {
       await send(2, { type: "webhook.error", updateType: "fixture", error: diagnostics });
       const args = { command, customer: { secret: nestedArg } };
       const result = { content: [
-        { type: "text", text: nestedResult },
+        { type: "text", text: JSON.stringify({ value: nestedResult, hidden: resultChild }) },
         { type: "image", data: attachment },
         { role: "developer", content: system },
       ] };

@@ -37,6 +37,47 @@ test("structured tool rules match nested JSON and preserve selected children", (
   });
 });
 
+test("JSON tool text applies scoped patterns and structured child rules together", () => {
+  const fieldPath = "gen_ai.tool.call.result.content.0.text";
+  const input = { content: [{ text: '{ "value": "FIXTURE_TEXT", "hidden": "FIXTURE_CHILD", "count": 3 }' }] };
+  const filterResult = (rules, value = input) => filterToolValue(policyFor(rules), "toolResults", value);
+  const rules = [
+    { id: "keep-prefix", fieldPath, pattern: "FIXTURE_", action: "keep" },
+    { id: "overlap", fieldPath, pattern: "FIXTURE_TEXT", action: "mask" },
+    { id: "replace-text", fieldPath, pattern: "TEXT", action: "replace", replacement: "$1-TEXT" },
+    { id: "drop-child", fieldPath: `${fieldPath}.hidden`, action: "drop" },
+  ];
+  const text = filterResult(rules).content[0].text;
+  assert.equal(typeof text, "string");
+  assert.deepEqual(JSON.parse(text), { value: "FIXTURE_$1-TEXT", count: 3 });
+  assert.deepEqual(JSON.parse(filterResult([rules[1], rules[3]]).content[0].text), {
+    value: "[REDACTED]", count: 3,
+  });
+
+  const drop = { id: "drop-text", fieldPath, pattern: "FIXTURE_TEXT", action: "drop" };
+  assert.deepEqual(filterResult([...rules, drop]), { content: [{}] });
+  const keep = { id: "keep-field", fieldPath, action: "keep" };
+  assert.deepEqual(JSON.parse(filterResult([keep, ...rules, drop]).content[0].text), {
+    value: "FIXTURE_TEXT", count: 3,
+  });
+  assert.deepEqual(filterResult(rules, { content: [{ text: '{ "count": 3 }' }] }), {
+    content: [{ text: '{ "count": 3 }' }],
+  });
+});
+
+test("JSON text replacement stays literal and cannot bypass child selection", () => {
+  const fieldPath = "gen_ai.tool.call.arguments";
+  const input = '{"visible":"FIXTURE_TEXT","hidden":"FIXTURE_CHILD"}';
+  const dropChild = { id: "drop-child", fieldPath: `${fieldPath}.hidden`, action: "drop" };
+  const filterArgs = (pattern, replacement) => filterToolValue(policyFor([
+    { id: "replace-text", fieldPath, pattern, action: "replace", replacement },
+    dropChild,
+  ]), "toolArguments", input);
+  assert.equal(filterArgs('"FIXTURE_TEXT"', "$2"), '{"visible":$2}');
+  assert.equal(filterArgs('"hidden"', '"renamed"'), undefined);
+  assert.equal(filterArgs(".+", "$3"), "$3");
+});
+
 test("opt-in rules inherit enabled and configured overrides have priority", () => {
   const defaults = { rules: [
     { id: "phone-number", action: "replace", replacement: "shared" },

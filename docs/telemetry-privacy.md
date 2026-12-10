@@ -102,6 +102,11 @@ derived fields by their exported names, such as `tool_command`.
    overlapping matches. A matching `drop` removes the value even when an
    earlier pattern matches part of it.
 
+When a tool field contains JSON text, scoped patterns apply to that text, and
+rules for nested paths still apply to the decoded children. The output stays
+a string. If child filtering changes a text match so the edits cannot be
+applied together, the plugin omits that field.
+
 ## Built-in rules
 
 OpenClaw preserves its legacy exports when no policy is configured. Add a

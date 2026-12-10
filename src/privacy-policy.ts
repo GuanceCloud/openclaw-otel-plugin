@@ -188,7 +188,7 @@ function selected(rule: Rule, paths: readonly FieldPath[], key: string, derived:
 
 type Edit = { start: number; end: number; replacement: string };
 
-function filterText(text: string, rules: readonly Rule[]): string | undefined {
+function findTextEdits(text: string, rules: readonly Rule[]): Edit[] | undefined {
   if (text.length > MAX_INPUT_CHARS) return undefined;
   let edits: Edit[] = [];
   for (const rule of rules) {
@@ -216,6 +216,10 @@ function filterText(text: string, rules: readonly Rule[]): string | undefined {
     }
     edits = edits.concat(additions).sort((a, b) => a.start - b.start || a.end - b.end);
   }
+  return edits.filter(({ start, end, replacement }) => text.slice(start, end) !== replacement);
+}
+
+function applyTextEdits(text: string, edits: readonly Edit[]): string | undefined {
   let start = 0;
   const output = edits.map((edit) => {
     const piece = text.slice(start, edit.start) + edit.replacement;
@@ -223,6 +227,11 @@ function filterText(text: string, rules: readonly Rule[]): string | undefined {
     return piece;
   }).join("") + text.slice(start);
   return output.length <= MAX_INPUT_CHARS ? output : undefined;
+}
+
+function filterText(text: string, rules: readonly Rule[]): string | undefined {
+  const edits = findTextEdits(text, rules);
+  return edits && applyTextEdits(text, edits);
 }
 
 const attachmentTypes = new Set([
@@ -277,10 +286,30 @@ export function filterContent(
           // A string that merely resembles JSON still receives text rules.
         }
         if (parsed !== undefined) {
+          // Unscoped patterns still run on decoded children. Scoped patterns
+          // also inspect the original text at the selected field path.
+          const scoped = whole ? [] : rules.filter((rule) => rule.path && rule.pattern);
+          const original = scoped.length ? stripAnsiEscapeCodes(current) : current;
+          const edits = findTextEdits(original, scoped);
+          if (!edits) return undefined;
+          if (edits.length === 1 && edits[0].start === 0 && edits[0].end === original.length) {
+            return applyTextEdits(original, edits);
+          }
           const filtered = walkObject(parsed as object, paths, depth);
           if (filtered === undefined) return undefined;
           const serialized = JSON.stringify(filtered);
-          return serialized === JSON.stringify(parsed) ? current : serialized;
+          if (serialized === JSON.stringify(parsed)) return edits.length ? applyTextEdits(original, edits) : current;
+          if (!edits.length) return serialized;
+
+          // If child filtering changes the original pattern matches, omit
+          // the field to enforce both policies and leave replacements intact.
+          const remaining = findTextEdits(serialized, scoped);
+          if (!remaining || remaining.length !== edits.length || edits.some((edit, index) => {
+            const next = remaining[index];
+            return edit.replacement !== next.replacement
+              || original.slice(edit.start, edit.end) !== serialized.slice(next.start, next.end);
+          })) return undefined;
+          return applyTextEdits(serialized, remaining);
         }
       }
       if (whole?.action === "keep") return current;
