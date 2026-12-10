@@ -5,6 +5,7 @@ import {
   onInternalDiagnosticEvent,
   type DiagnosticEventPayload,
 } from "openclaw/plugin-sdk/diagnostic-runtime";
+import { createContentProjection } from "./telemetry-privacy.js";
 import type { OtelPluginConfig } from "./config.js";
 import { createDiagnosticEventHandler } from "./diagnostic-event-handler.js";
 import { startOtelBootstrap } from "./otel-bootstrap.js";
@@ -26,8 +27,6 @@ import {
   buildGenAiWorkflowMetricAttrs,
   buildRunScopeAttrs,
   buildTranscriptReplayEvent,
-  clipPreview,
-  clipValuePreview,
   createDiagnosticEventDispatcher,
   createSessionKeyResolver,
   createRunState,
@@ -38,12 +37,9 @@ import {
   loadSnapshotForEvent,
   MIN_VISIBLE_CHILD_MS,
   MIN_VISIBLE_MODEL_MS,
-  normalizeReasoningPreview,
   normalizeFinalStatus,
   normalizeOutcome,
-  normalizeUserInputPreview,
   parseSessionKey,
-  redactSensitiveText,
   recordGenAiAgentOperationMetrics,
   readReplayFinalizationState,
   rememberRunId,
@@ -71,6 +67,7 @@ export function createOtelPluginService(
   config: OtelPluginConfig,
   runtime?: RuntimeLike,
 ): OpenClawPluginService {
+  const content = createContentProjection(config.privacy, config.captureContent === "full");
   let sdk: any = null;
   let sessionStore: SessionSnapshotStore | null = null;
   let unsubscribeDiagnostic: (() => void) | null = null;
@@ -124,7 +121,10 @@ export function createOtelPluginService(
         return;
       }
 
-      sessionStore = createSessionSnapshotStore(ctx.stateDir);
+      if (config.privacy?.invalid) {
+        ctx.logger.warn?.("[otel-plugin] invalid telemetry privacy policy; content capture disabled");
+      }
+      sessionStore = createSessionSnapshotStore(ctx.stateDir, content);
       const sessionKeyResolver = createSessionKeyResolver((sessionId) =>
         sessionStore?.resolveSessionKeyById(sessionId),
       );
@@ -400,13 +400,13 @@ export function createOtelPluginService(
           "openclaw.session.cwd": snapshot.sessionCwd,
           "openclaw.input.preview":
             nextAttrs["openclaw.input.preview"] ??
-            (suppressSessionInputPreview ? undefined : normalizeUserInputPreview(snapshot.lastUserText)),
+            (suppressSessionInputPreview ? undefined : content.user(snapshot.lastUserText)),
           "openclaw.output.preview":
             nextAttrs["openclaw.output.preview"] ??
-            (suppressSessionOutputPreview ? undefined : clipPreview(snapshot.lastAssistantText)),
+            (suppressSessionOutputPreview ? undefined : content.snapshotAssistant(snapshot)),
           output_summary:
             nextAttrs.output_summary ??
-            (suppressSessionOutputSummary ? undefined : normalizeReasoningPreview(snapshot.lastAssistantThinking)),
+            (suppressSessionOutputSummary ? undefined : content.snapshotReasoning(snapshot, true)),
           output_text_length:
             nextAttrs.output_text_length ??
             (suppressSessionOutputSummary ? undefined : snapshot.lastAssistantThinking?.length),
@@ -889,7 +889,7 @@ export function createOtelPluginService(
 
       const emitModelTurnDebugLog = (payload: Record<string, unknown>) => {
         try {
-          ctx.logger.info(`[otel-plugin] model-turn ${JSON.stringify(payload)}`);
+          ctx.logger.info(`[otel-plugin] model-turn ${JSON.stringify(content.attributes(payload))}`);
         } catch {
           ctx.logger.info("[otel-plugin] model-turn log failed to serialize");
         }
@@ -914,16 +914,19 @@ export function createOtelPluginService(
         const requestKey = "sessionKey" in evt || "sessionId" in evt ? resolveRequestKey(evt, false) : undefined;
         const currentRun = requestKey ? activeRuns.get(requestKey) : undefined;
         const currentRoot = requestKey ? activeRoots.get(requestKey) : undefined;
+        const exception = content.active
+          ? content.diagnostic(options?.exception, "exception.message")
+          : options?.exception;
         diagnosticsLogger.emit({
-          body: options?.body ? redactSensitiveText(options.body) : evt.type,
+          body: options?.body ?? evt.type,
           eventName: options?.eventName ?? evt.type,
           severityNumber: options?.severityNumber,
           severityText: options?.severityText,
-          attributes: traceAttrs(enrichWithTranscript(sessionKey, {
+          attributes: content.attributes(traceAttrs(enrichWithTranscript(sessionKey, {
             "openclaw.event.type": evt.type,
             ...attrs,
-          })),
-          ...(options?.exception ? { exception: options.exception } : {}),
+          }))),
+          ...(exception ? { exception } : {}),
           timestamp: eventTimestamp(evt),
           observedTimestamp: new Date(),
           context: options?.context ?? currentRun?.modelCtx ?? currentRun?.ctx ?? currentRoot?.ctx ?? context.active(),
@@ -989,7 +992,7 @@ export function createOtelPluginService(
         ensureRuntimeLifecycleSpans(transcriptEvt, {
           createIfMissing: true,
           snapshot,
-          outputPreview: clipPreview(snapshot.lastAssistantText),
+          outputPreview: content.snapshotAssistant(snapshot),
           outputLength: snapshot.lastAssistantText?.length,
           outcome: "completed",
         });
@@ -1099,9 +1102,12 @@ export function createOtelPluginService(
             continue;
           }
           const sessionId = trajectoryRun.sessionId ?? latestSnapshot?.sessionId;
-          const userText = trajectoryRun.finalPromptText ?? trajectoryRun.userText;
+          // The host's rendered prompt may mix instructions, user text and
+          // injected context. Use the typed user copy under an active policy.
+          const userText = content.active ? trajectoryRun.userText : trajectoryRun.finalPromptText ?? trajectoryRun.userText;
+          const inputPreview = content.active || content.previewLimit ? content.user(userText) : userText;
           const assistantText = trajectoryRun.assistantText;
-          const outputPreview = clipPreview(assistantText);
+          const outputPreview = content.assistant(assistantText);
           const usageTotals = resolveUsageTokenTotals({
             input: trajectoryRun.usage?.input,
             output: trajectoryRun.usage?.output,
@@ -1136,7 +1142,7 @@ export function createOtelPluginService(
               "openclaw.channel": latestSnapshot?.lastChannel,
               "openclaw.provider": trajectoryRun.provider,
               "openclaw.model": trajectoryRun.model,
-              "openclaw.input.preview": userText,
+              "openclaw.input.preview": inputPreview,
               "openclaw.input.length": userText?.length,
               "openclaw.output.preview": outputPreview,
               "openclaw.output.length": assistantText?.length,
@@ -1186,7 +1192,7 @@ export function createOtelPluginService(
               ...baseAttrs,
               "span.kind": "model",
               turn_index: 1,
-              input_preview: userText,
+              input_preview: inputPreview,
               output_preview: outputPreview,
               output_length: assistantText?.length,
               usage_input_tokens: usageTotals.inputTokens,
@@ -1235,7 +1241,7 @@ export function createOtelPluginService(
             usage_total_tokens: usageTotals.totalTokens,
             usage_cache_read_input_tokens: usageTotals.cacheReadTokens,
             usage_cache_write_input_tokens: usageTotals.cacheWriteTokens,
-            input_preview: userText,
+            input_preview: inputPreview,
             output_preview: outputPreview,
             output_kind: assistantText ? "text" : undefined,
           });
@@ -1341,7 +1347,8 @@ export function createOtelPluginService(
           recentSessionSweepAt = now;
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
-          ctx.logger.error?.(`[otel-plugin] active session metrics scan failed: ${message}`);
+          const details = content.text(message, "toolResults", "error");
+          ctx.logger.error?.(`[otel-plugin] active session metrics scan failed${details ? `: ${details}` : ""}`);
         }
       };
 
@@ -1508,7 +1515,7 @@ export function createOtelPluginService(
         const snapshot = loadSnapshotForEvent(evt, loadSessionSnapshot, resolveSessionKey);
         root.span.setAttributes(traceAttrs({
           session_update_time: evt.ts,
-          "openclaw.input.preview": normalizeUserInputPreview(snapshot?.lastUserText),
+          "openclaw.input.preview": content.user(snapshot?.lastUserText),
           "openclaw.input.length": snapshot?.lastUserText?.length,
         }));
         const run = existing ?? createRunState(root.ctx, evt.ts, evt.ts);
@@ -1913,6 +1920,7 @@ export function createOtelPluginService(
       };
 
       const toolSpanManager = createToolSpanManager({
+        content,
         tracer,
         trace,
         SpanKind,
@@ -1960,6 +1968,7 @@ export function createOtelPluginService(
       }) ?? null;
 
       const handleDiagnosticEvent = createDiagnosticEventHandler({
+        content,
         trace,
         instruments,
         SpanStatusCode,
@@ -2062,17 +2071,21 @@ export function createOtelPluginService(
               }
               span.setAttributes(traceAttrs(enrichWithTranscript(sessionKey, {
                 __min_snapshot_user_ts: minUserTs,
+                __suppress_session_input_preview: content.active,
+                __suppress_session_output_preview: content.active,
+                __suppress_session_output_summary: content.active,
                 "openclaw.sessionId": sessionId,
-                "openclaw.input.preview": turn.inputPreview ?? normalizeUserInputPreview(snapshot.lastUserText),
+                "openclaw.input.preview": turn.inputPreview ?? (content.active ? undefined : content.user(snapshot.lastUserText)),
                 "openclaw.input.length": turn.inputPreview?.length ?? snapshot.lastUserText?.length,
-                "openclaw.output.preview": turn.outputPreview ?? clipPreview(snapshot.lastAssistantText),
+                "openclaw.output.preview": turn.outputPreview ?? (content.active ? undefined : content.snapshotAssistant(snapshot)),
+                output_summary: content.active ? turn.thinkingPreview : undefined,
                 "openclaw.output.length": turn.text?.length ?? turn.outputPreview?.length ?? snapshot.lastAssistantText?.length,
                 "openclaw.output.kind": turn.outputKind ?? "text",
                 "gen_ai.input.messages": turn.inputMessages,
                 "gen_ai.output.messages": turn.outputMessages,
                 tool_call_id: toolCall?.callId,
                 tool_name: toolCall?.name,
-                tool_args_preview: toolCall ? clipValuePreview(toolCall.args) : undefined,
+                tool_args_preview: toolCall ? content.active ? toolCall.argsPreview : content.valuePreview(toolCall.args) : undefined,
               })));
               finish();
               return;

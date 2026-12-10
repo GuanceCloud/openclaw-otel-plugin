@@ -144,6 +144,8 @@ Key fields:
 - `logsPath`: logs route
 - `headers`: shared HTTP headers
 - `resourceAttributes`: fixed OTEL resource attributes
+- `captureContent` and `privacy`: configure content capture and redaction.
+  See [telemetry privacy](docs/telemetry-privacy.md) for the policy and examples.
 
 Compatibility field still accepted:
 

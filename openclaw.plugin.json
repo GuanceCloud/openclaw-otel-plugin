@@ -10,6 +10,12 @@
       "enabled": {
         "type": "boolean"
       },
+      "captureContent": {
+        "description": "Disable content with none, keep existing preview sizes with preview, or increase captured text limits with full."
+      },
+      "privacy": {
+        "description": "Telemetry content policy. The plugin validates it at runtime and suppresses content if it is malformed."
+      },
       "endpoint": {
         "type": "string"
       },

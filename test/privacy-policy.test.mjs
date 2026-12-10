@@ -1,0 +1,93 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { resolveOtelPluginConfig } from "../dist/src/config.js";
+import { filterContent, filterToolValue, resolvePrivacyPolicy } from "../dist/src/privacy-policy.js";
+import { createContentProjection } from "../dist/src/telemetry-privacy.js";
+
+const policyFor = (rules) => resolvePrivacyPolicy({ defaults: { rules } });
+const filter = (policy, text) => filterContent(policy, "userInput", text, "input_preview");
+
+test("whole-field rules and original-text regex precedence are deterministic", () => {
+  const rules = [
+    { id: "first", pattern: "AB", action: "keep" },
+    { id: "overlap", pattern: "BC", action: "mask" },
+    { id: "literal", pattern: "CD", action: "replace", replacement: "$1-AB" },
+    { id: "last", pattern: "DROP", action: "drop" },
+  ];
+  assert.equal(filter(policyFor(rules), "ABCD"), "AB$1-AB");
+  assert.equal(filter(policyFor(rules), "ABCD DROP"), undefined);
+  const whole = { id: "whole", fieldPath: "input_preview", action: "keep" };
+  assert.equal(filter(policyFor([...rules, whole]), "AB DROP"), "AB DROP");
+  assert.equal(filter(policyFor([
+    { id: "keep", pattern: "AB", action: "keep" },
+    { id: "drop", pattern: "AB", action: "drop" },
+  ]), "AB"), undefined);
+});
+
+test("structured tool rules match nested JSON and preserve selected children", () => {
+  const policy = policyFor([
+    { id: "container", fieldPath: "gen_ai.tool.call.arguments", action: "keep" },
+    { id: "drop-first", fieldPath: "gen_ai.tool.call.arguments.items.0", action: "drop" },
+    { id: "mask-secret", fieldPath: "gen_ai.tool.call.arguments.items.*.secret", pattern: "fixture", action: "mask" },
+    { id: "credential-key" },
+  ]);
+  const args = JSON.stringify({ items: [{ secret: "fixture" }, { secret: "fixture", password: "synthetic" }] });
+  assert.deepEqual(JSON.parse(filterToolValue(policy, "toolArguments", args)), {
+    items: [null, { secret: "[REDACTED]", password: "[REDACTED]" }],
+  });
+});
+
+test("opt-in rules inherit enabled and configured overrides have priority", () => {
+  const defaults = { rules: [
+    { id: "phone-number", action: "replace", replacement: "shared" },
+    { id: "shared", pattern: "item", action: "replace", replacement: "shared" },
+  ] };
+  assert.equal(filter(resolvePrivacyPolicy({ defaults }), "202-555-0134"), "202-555-0134");
+  const agents = { openclaw: { rules: [
+    { id: "phone-number", enabled: true, replacement: "phone" },
+    { id: "agent", pattern: "item", action: "replace", replacement: "first" },
+  ] } };
+  assert.equal(filter(resolvePrivacyPolicy({ defaults, agents }), "202-555-0134 item"), "phone first");
+});
+
+test("malformed policy or capture mode closes content independently of telemetry metadata", () => {
+  for (const privacy of [
+    null, [], false, { defaults: null },
+    { defaults: { categories: { toolResults: "false" } } },
+    { defaults: { rules: [{ id: "a" }] } },
+    { defaults: { rules: [{ id: "a", pattern: "(", action: "keep" }] } },
+    { defaults: { rules: [{ id: "a", fieldPath: "x", action: "keep" }, { id: "a", enabled: false }] } },
+    { agents: { unrelated: { arbitrary: true } } },
+  ]) {
+    const config = resolveOtelPluginConfig({ privacy, logsEnabled: true });
+    assert.equal(config.enabled, true);
+    assert.equal(config.logsEnabled, true);
+    assert.equal(config.privacy.invalid, true);
+    assert.equal(filter(config.privacy, "fixture"), undefined);
+  }
+  const config = resolveOtelPluginConfig({ captureContent: "typo" });
+  assert.equal(config.privacy.invalid, true);
+});
+
+test("rules see the original content before the preview limit", () => {
+  const prefix = "x".repeat(1190);
+  const marker = "FIXTURE-NEAR-CLIP-BOUNDARY";
+  const policy = policyFor([{ id: "clip", pattern: marker, action: "replace", replacement: "[MASK]" }]);
+  assert.equal(createContentProjection(policy).assistant(prefix + marker), prefix + "[MASK]");
+  const text = "x".repeat(1500);
+  assert.equal(createContentProjection().assistant(text).length, 1200);
+  assert.equal(createContentProjection(undefined, true).assistant(text), text);
+});
+
+test("configured credential rules retain header names and mask complete and incomplete blocks", () => {
+  const policy = policyFor([
+    { id: "credential-private-key-block" }, { id: "credential-private-key-remainder" },
+    { id: "credential-header" }, { id: "credential-assignment" },
+    { id: "credential-token" },
+  ]);
+  const text = "Authorization: synthetic\npassword=fixture\nsk-synthetic123456\n"
+    + "-----BEGIN PRIVATE KEY-----\nfixture1\n-----END PRIVATE KEY-----\n"
+    + "visible\n-----BEGIN PRIVATE KEY-----\nfixture2";
+  assert.equal(filter(policy, text),
+    "Authorization: [REDACTED]\npassword=[REDACTED]\n[REDACTED]\n[REDACTED PRIVATE KEY]\nvisible\n[REDACTED PRIVATE KEY]");
+});

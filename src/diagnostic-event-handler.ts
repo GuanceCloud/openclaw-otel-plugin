@@ -1,10 +1,10 @@
 import type { DiagnosticEventPayload } from "openclaw/plugin-sdk/diagnostic-runtime";
 import type { ActiveRootSpan, ActiveRunSpan, MetricInstruments, SessionSnapshot, TranscriptAssistantTurn } from "./service-types.js";
+import { createContentProjection, type ContentProjection } from "./telemetry-privacy.js";
 import {
   addEvent,
   buildGenAiClientTokenMetricAttrs,
   buildGenAiClientModelMetricAttrs,
-  clipPreview,
   durationMsToSeconds,
   endSpanSafely,
   endTimeFromStart,
@@ -61,6 +61,7 @@ type ChildSpanFactory = (
 };
 
 type DiagnosticEventHandlerDeps = {
+  content?: ContentProjection;
   trace: any;
   instruments: MetricInstruments;
   SpanStatusCode: any;
@@ -220,6 +221,7 @@ export function createDiagnosticEventHandler(deps: DiagnosticEventHandlerDeps) {
     resolveSessionKey,
     enrichWithTranscript,
     createChildSpan,
+    content = createContentProjection(),
     emitDiagnosticLog,
     emitRuntimeOrchestrationSpan,
     ensureRuntimeLifecycleSpans,
@@ -343,7 +345,7 @@ export function createDiagnosticEventHandler(deps: DiagnosticEventHandlerDeps) {
     if (!run || run.assistantSpanEmitted) {
       return;
     }
-    const outputPreview = options?.outputPreview ?? clipPreview(snapshot?.lastAssistantText);
+    const outputPreview = options?.outputPreview ?? content.snapshotAssistant(snapshot);
     const outputLength = options?.outputLength ?? snapshot?.lastAssistantText?.length;
     const endTs = typeof options?.ts === "number"
       ? options.ts
@@ -904,7 +906,7 @@ export function createDiagnosticEventHandler(deps: DiagnosticEventHandlerDeps) {
             {
               createIfMissing: true,
               snapshot: replaySnapshotIsFresh ? snapshot : undefined,
-              outputPreview: replaySnapshotIsFresh ? clipPreview(snapshot?.lastAssistantText) : undefined,
+              outputPreview: replaySnapshotIsFresh ? content.snapshotAssistant(snapshot) : undefined,
               outputLength: replaySnapshotIsFresh ? snapshot?.lastAssistantText?.length : undefined,
               outcome: evt.state,
             },
@@ -914,7 +916,7 @@ export function createDiagnosticEventHandler(deps: DiagnosticEventHandlerDeps) {
             && (hasActiveTrace || snapshot?.runCompleted === true);
           if (shouldEmitAssistantSpan) {
             emitAssistantSpan(replayEvt, getRun(replayEvt, false), snapshot, {
-              outputPreview: clipPreview(snapshot?.lastAssistantText),
+              outputPreview: content.snapshotAssistant(snapshot),
               outputLength: snapshot?.lastAssistantText?.length,
               ts: evt.ts,
             });
@@ -1243,7 +1245,7 @@ export function createDiagnosticEventHandler(deps: DiagnosticEventHandlerDeps) {
           && replaySnapshotFreshness !== false
           && (hasActiveTrace || replaySnapshotCompleted);
         const replaySnapshotOutputPreview = replaySnapshotIsFresh
-          ? clipPreview(snapshot?.lastAssistantText)
+          ? content.snapshotAssistant(snapshot)
           : undefined;
         const processedAttrs = {
           "openclaw.channel": evt.channel,
@@ -1294,7 +1296,7 @@ export function createDiagnosticEventHandler(deps: DiagnosticEventHandlerDeps) {
         });
         if (shouldEmitAssistantSpan) {
           emitAssistantSpan(replayEvt, run, snapshot, {
-            outputPreview: replaySnapshotOutputPreview ?? clipPreview(snapshot?.lastAssistantText),
+            outputPreview: replaySnapshotOutputPreview ?? content.snapshotAssistant(snapshot),
             outputLength: snapshot?.lastAssistantText?.length,
             ts: evt.ts,
           });

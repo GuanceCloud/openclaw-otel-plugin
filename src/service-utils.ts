@@ -1356,7 +1356,7 @@ export function endSpanSafely(span: any, endTime?: Date) {
   }
 }
 
-export function clipPreview(text: string | undefined): string | undefined {
+export function clipPreview(text: string | undefined, limit = PREVIEW_LIMIT): string | undefined {
   if (!text) {
     return undefined;
   }
@@ -1371,8 +1371,8 @@ export function clipPreview(text: string | undefined): string | undefined {
   if (!normalized) {
     return undefined;
   }
-  const clipped = normalized.length > PREVIEW_LIMIT
-    ? `${normalized.slice(0, PREVIEW_LIMIT - 3)}...`
+  const clipped = normalized.length > limit
+    ? `${normalized.slice(0, limit - 3)}...`
     : normalized;
   return redactSensitiveText(clipped);
 }
@@ -1390,7 +1390,11 @@ export function summarizeToolCallOutput(toolNames: string[]): string | undefined
   return clipPreview(`toolCall:${normalized.join(",")}`);
 }
 
-export function normalizeUserInputPreview(text: string | undefined): string | undefined {
+export function normalizeUserInputPreview(
+  text: string | undefined,
+  filter?: (text: string) => string | undefined,
+  limit?: number,
+): string | undefined {
   if (!text) {
     return undefined;
   }
@@ -1404,10 +1408,10 @@ export function normalizeUserInputPreview(text: string | undefined): string | un
     .replace(/^\[[^\]]+\]\s*/, "")
     .trim();
 
-  return clipPreview(normalized);
+  return clipPreview(filter ? filter(normalized) : normalized, limit);
 }
 
-export function normalizeReasoningPreview(text: string | undefined): string | undefined {
+export function normalizeReasoningPreview(text: string | undefined, limit = REASONING_PREVIEW_LIMIT): string | undefined {
   if (!text) {
     return undefined;
   }
@@ -1433,23 +1437,23 @@ export function normalizeReasoningPreview(text: string | undefined): string | un
   if (!compact) {
     return undefined;
   }
-  const clipped = compact.length > REASONING_PREVIEW_LIMIT
-    ? `${compact.slice(0, REASONING_PREVIEW_LIMIT - 3)}...`
+  const clipped = compact.length > limit
+    ? `${compact.slice(0, limit - 3)}...`
     : compact;
   return redactSensitiveText(clipped);
 }
 
-export function clipValuePreview(value: unknown): string | undefined {
+export function clipValuePreview(value: unknown, limit?: number): string | undefined {
   if (value === undefined) {
     return undefined;
   }
   if (typeof value === "string") {
-    return clipPreview(value);
+    return clipPreview(value, limit);
   }
   try {
-    return clipPreview(JSON.stringify(value));
+    return clipPreview(JSON.stringify(value), limit);
   } catch {
-    return clipPreview(String(value));
+    return clipPreview(String(value), limit);
   }
 }
 
@@ -1764,6 +1768,7 @@ export function buildToolAttrs(
     skillCallId?: string;
     skillResultStatus?: "completed" | "error";
     originalToolName?: string;
+    previewLimit?: number;
   },
 ): Record<string, string | number | boolean | undefined> {
   const toolIdentity = inferMcpToolIdentity(
@@ -1809,10 +1814,10 @@ export function buildToolAttrs(
     "openclaw.tool.namespace": toolIdentity.namespace,
     "openclaw.tool.mcp_name": mcpToolName,
     "openclaw.tool.mcp_host": mcpToolHost,
-    "openclaw.tool.args.preview": clipValuePreview(options?.args),
-    "openclaw.tool.meta.preview": clipValuePreview(options?.meta),
-    "openclaw.tool.result.preview": clipValuePreview(options?.result),
-    "openclaw.tool.partial_result.preview": clipValuePreview(options?.partialResult),
+    "openclaw.tool.args.preview": clipValuePreview(options?.args, options?.previewLimit),
+    "openclaw.tool.meta.preview": clipValuePreview(options?.meta, options?.previewLimit),
+    "openclaw.tool.result.preview": clipValuePreview(options?.result, options?.previewLimit),
+    "openclaw.tool.partial_result.preview": clipValuePreview(options?.partialResult, options?.previewLimit),
     ...(options?.skillCallId ? { "openclaw.skill.call_id": options.skillCallId } : {}),
   };
 }

@@ -2,6 +2,10 @@
 
 Current work is recorded by calendar day. Historical entries before the current day are backfilled by week.
 
+## 2026-12-10
+
+- Add OpenClaw telemetry privacy configuration for live events, transcript and trajectory replay, traces, and diagnostic logs. Filter structured content before generating previews and later model inputs, while retaining telemetry metadata and metrics when a policy is invalid.
+
 ## 2026-11-23
 
 Release: `v0.8.2` (stable).
