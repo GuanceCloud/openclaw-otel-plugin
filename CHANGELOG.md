@@ -4,6 +4,8 @@ Current work is recorded by calendar day. Historical entries before the current 
 
 ## 2026-12-30
 
+Release: `v0.8.4` (stable).
+
 - Scope privacy rules by source category across live events, replay, tool JSON and diagnostics. Validate policies offline with the bundled `dist/check-privacy.cjs` and report invalid settings without printing their values.
 - Omit collector URLs from startup and export logs.
 

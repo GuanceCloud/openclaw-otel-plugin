@@ -1,7 +1,7 @@
 # OpenClaw telemetry privacy
 
-**Version**. Rule `category` and the offline checker require a build containing
-this change. Released v0.8.3 rejects `category` and disables content.
+**Version**. Rule `category` and the offline checker require v0.8.4 or later.
+v0.8.3 rejects `category` and disables content.
 
 Merge the example into `~/.openclaw/openclaw.json`. Preserve the existing
 plugin entry, endpoint, headers and other settings. Restart the gateway after
