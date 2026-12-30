@@ -9,14 +9,16 @@ const define = {
 };
 
 await build({
-  entryPoints: ["index.ts"],
+  entryPoints: ["index.ts", "src/check-privacy.ts"],
   bundle: true,
   platform: "node",
   format: "cjs",
   target: "node22",
   define,
   external: ["openclaw/plugin-sdk/*"],
-  outfile: "dist/index.cjs",
+  outdir: "dist",
+  entryNames: "[name]",
+  outExtension: { ".js": ".cjs" },
 });
 
 await build({

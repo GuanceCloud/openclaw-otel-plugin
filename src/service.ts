@@ -59,10 +59,7 @@ import {
   writeReplayFinalizationState,
 } from "./service-utils.js";
 import { createToolSpanManager } from "./tool-span-manager.js";
-import {
-  normalizeTerminalSpanAttrs,
-  resolveOtelUrl,
-} from "./trace-runtime.js";
+import { normalizeTerminalSpanAttrs } from "./trace-runtime.js";
 export function createOtelPluginService(
   config: OtelPluginConfig,
   runtime?: RuntimeLike,
@@ -122,7 +119,7 @@ export function createOtelPluginService(
       }
 
       if (config.privacy?.invalid) {
-        ctx.logger.warn?.("[otel-plugin] invalid telemetry privacy policy; content capture disabled");
+        ctx.logger.warn?.(`[otel-plugin] PRIVACY_POLICY_INVALID: ${config.privacy.diagnostic}. Content disabled. Metadata collection continues.`);
       }
       sessionStore = createSessionSnapshotStore(ctx.stateDir, content);
       const sessionKeyResolver = createSessionKeyResolver((sessionId) =>
@@ -2135,14 +2132,14 @@ export function createOtelPluginService(
       sessionMetricsInterval.unref?.();
 
       ctx.logger.info(
-        `[otel-plugin] trace exporter enabled (${config.protocol}) -> ${resolveOtelUrl(config.endpoint, config.tracePath)}`,
+        `[otel-plugin] trace exporter enabled (${config.protocol})`,
       );
       ctx.logger.info(
-        `[otel-plugin] metric exporter enabled (${config.protocol}) -> ${resolveOtelUrl(config.endpoint, config.metricsPath)}`,
+        `[otel-plugin] metric exporter enabled (${config.protocol})`,
       );
       if (config.logsEnabled) {
         ctx.logger.info(
-          `[otel-plugin] log exporter enabled (${config.protocol}) -> ${resolveOtelUrl(config.endpoint, config.logsPath)}`,
+          `[otel-plugin] log exporter enabled (${config.protocol})`,
         );
       } else {
         ctx.logger.info("[otel-plugin] log exporter disabled");

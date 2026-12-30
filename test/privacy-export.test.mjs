@@ -12,16 +12,17 @@ import otlp from "@opentelemetry/otlp-transformer/build/src/generated/root.js";
 
 const mode = process.env.OPENCLAW_PRIVACY_TEST_MODE;
 const pluginId = "openclaw-otel-plugin";
-const user = "FIXTURE_USER_INPUT";
-const assistant = "FIXTURE_ASSISTANT_OUTPUT";
+const digits = "123456789012";
+const user = `FIXTURE_USER_INPUT number ${digits} ${digits}3456`;
+const assistant = `FIXTURE_ASSISTANT_OUTPUT ${digits}`;
 const thinking = "FIXTURE_REASONING_OUTPUT";
-const command = "FIXTURE_COMMAND";
-const nestedArg = "FIXTURE_NESTED_ARG";
-const nestedResult = "FIXTURE_NESTED_RESULT";
+const command = `FIXTURE_COMMAND ${digits}`;
+const nestedArg = `FIXTURE_NESTED_ARG ${digits}`;
+const nestedResult = `FIXTURE_NESTED_RESULT ${digits}`;
 const resultChild = "FIXTURE_RESULT_CHILD";
-const attachment = "FIXTURE_ATTACHMENT";
-const diagnostics = "FIXTURE_DIAGNOSTIC_ERROR";
-const system = "FIXTURE_SYSTEM_INSTRUCTIONS";
+const attachment = `FIXTURE_ATTACHMENT ${digits}`;
+const diagnostics = `FIXTURE_DIAGNOSTIC_ERROR ${digits}`;
+const system = `FIXTURE_SYSTEM_INSTRUCTIONS ${digits}`;
 const partial = "FIXTURE_PARTIAL";
 const phone = "202-555-0134";
 const email = "synthetic@example.test";
@@ -34,6 +35,8 @@ const allContent = [
   user, assistant, thinking, command, nestedArg, nestedResult, resultChild, attachment, diagnostics, partial, system,
   phone, email, ipv4, jwt, oldCredential,
 ];
+const example = JSON.parse(fs.readFileSync(new URL("../docs/telemetry-privacy.md", import.meta.url), "utf8")
+  .split("```json")[1].split("```")[0]).plugins.entries[pluginId].config;
 const categories = {
   userInput: false, toolArguments: false, attachments: false, toolResults: false, systemInstructions: false,
 };
@@ -41,12 +44,12 @@ const privacy = {
   defaults: {
     categories: { assistantOutput: false, attachments: false },
     rules: [
-      { id: "fixture-command", fieldPath: "gen_ai.tool.call.arguments.command", action: "replace", replacement: "shared" },
+      { id: "fixture-command", category: "toolArguments", fieldPath: "gen_ai.tool.call.arguments.command", action: "replace", replacement: "shared" },
       { id: "fixture-args", fieldPath: "gen_ai.tool.call.arguments.customer.secret", action: "drop" },
-      { id: "fixture-result", fieldPath: "gen_ai.tool.call.result.content.0.text", pattern: nestedResult,
+      { id: "fixture-result", category: "toolResults", fieldPath: "gen_ai.tool.call.result.content.0.text", pattern: nestedResult,
         action: "replace", replacement: "FILTERED_RESULT" },
       { id: "fixture-result-child", fieldPath: "gen_ai.tool.call.result.content.0.text.hidden", action: "drop" },
-      { id: "fixture-diagnostic", pattern: diagnostics, action: "replace", replacement: "FILTERED_DIAGNOSTIC" },
+      { id: "fixture-diagnostic", category: "toolResults", pattern: diagnostics, action: "replace", replacement: "FILTERED_DIAGNOSTIC" },
       { id: "fixture-partial", pattern: partial, action: "drop" },
       { id: "phone-number", enabled: true },
       { id: "email-address", enabled: true },
@@ -63,7 +66,7 @@ const privacy = {
 
 if (!mode) {
   const invoke = promisify(execFile);
-  for (const scenario of ["legacy", "categories", "user-off", "assistant-off", "replace", "replay", "trajectory", "malformed", "none"]) {
+  for (const scenario of ["example", "full", "invalid-category", "legacy", "categories", "user-off", "assistant-off", "replace", "replay", "trajectory", "malformed", "none"]) {
     test(`OpenClaw privacy at the OTLP wire boundary: ${scenario}`, { timeout: 16000 }, async () => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-privacy-test-"));
       try {
@@ -88,7 +91,24 @@ if (!mode) {
         for (const sentinel of allContent) assert.ok(!state.includes(sentinel), sentinel);
 
         const wire = JSON.stringify({ traces, logs, metrics, hostLogs });
-        if (scenario === "legacy") {
+        assert.ok(!wire.includes("PRIVATE_CONFIG"));
+        if (["example", "full", "trajectory"].includes(scenario)) {
+          assert.ok(!wire.includes(`number ${digits}`));
+          assert.ok(wire.includes(`number [BANK_CARD] ${digits}3456`));
+          assert.ok(wire.includes(assistant));
+          if (scenario === "trajectory") {
+            assert.ok(!wire.includes(system));
+            assert.ok(wire.includes("trajectory"));
+          } else {
+            for (const text of [nestedArg, nestedResult, command, attachment, system, diagnostics]) {
+              assert.ok(wire.includes(text), text);
+            }
+            const history = spans.flatMap((span) => span.attributes)
+              .filter(({ key }) => key === "gen_ai.input.messages").map(({ value }) => value.stringValue);
+            assert.ok(history.some((text) => text.includes("[BANK_CARD]") && text.includes(nestedResult)));
+            assert.ok(JSON.stringify(logs).includes("[BANK_CARD]"));
+          }
+        } else if (scenario === "legacy") {
           for (const sentinel of allContent) assert.ok(wire.includes(sentinel), `missing legacy ${sentinel}`);
         } else if (scenario === "categories") {
           for (const sentinel of [user, command, nestedArg, nestedResult, resultChild, attachment, diagnostics, partial]) {
@@ -104,10 +124,6 @@ if (!mode) {
           for (const sentinel of [assistant, thinking, system]) assert.ok(!wire.includes(sentinel), sentinel);
           for (const sentinel of [user, command, nestedResult, attachment]) assert.ok(wire.includes(sentinel), sentinel);
           assert.ok(spans.some((span) => span.name === "assistant"));
-        } else if (scenario === "trajectory") {
-          assert.ok(!wire.includes(system));
-          assert.ok(wire.includes(user) && wire.includes(assistant));
-          assert.ok(wire.includes("trajectory"));
         } else if (scenario === "replace" || scenario === "replay") {
           for (const sentinel of [command, nestedArg, nestedResult, resultChild, attachment, diagnostics, partial, phone, ipv4, jwt, oldCredential]) {
             assert.ok(!wire.includes(sentinel), `rule leaked ${sentinel}`);
@@ -133,6 +149,9 @@ if (!mode) {
             assert.equal(history[0].parts[0].content, laterInput.input_preview);
           }
         } else {
+          if (scenario === "invalid-category") {
+            assert.match(JSON.stringify(hostLogs), /PRIVACY_POLICY_INVALID: privacy.defaults.rules\[0\].category/);
+          }
           for (const sentinel of allContent) assert.ok(!wire.includes(sentinel), `closed policy leaked ${sentinel}`);
           assert.ok(!spans.some((span) => span.attributes.some(({ key }) =>
             key === "gen_ai.input.messages" || key === "gen_ai.output.messages" || key === "tool_args_preview")));
@@ -162,7 +181,7 @@ if (!mode) {
   };
   let retried = false;
   const server = http.createServer(async (req, res) => {
-    const kind = req.url.slice("/v1/".length);
+    const kind = req.url.split("?")[0].slice("/v1/".length);
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const codec = decoders[kind];
@@ -178,13 +197,18 @@ if (!mode) {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const entry = {
     endpoint: `http://127.0.0.1:${server.address().port}`, logsEnabled: true,
+    tracePath: "v1/traces?token=PRIVATE_CONFIG", headers: { "X-Token": "PRIVATE_CONFIG" },
     flushIntervalMs: 1000, tracePayloadDebugEnabled: true,
     ...(mode === "categories" ? { privacy: { defaults: { categories } } } : {}),
     ...(mode === "user-off" ? { privacy: { defaults: { categories: { userInput: false } } } } : {}),
     ...(mode === "assistant-off" ? {
       privacy: { defaults: { categories: { assistantOutput: false, systemInstructions: false } } },
     } : {}),
-    ...(mode === "trajectory" ? { privacy: { defaults: { categories: { systemInstructions: false } } } } : {}),
+    ...(["example", "full", "trajectory"].includes(mode) ? example : {}),
+    ...(mode === "full" ? { captureContent: "full" } : {}),
+    ...(mode === "invalid-category" ? { privacy: { defaults: { rules: [
+      { id: "PRIVATE_CONFIG", category: "PRIVATE_CONFIG", pattern: "PRIVATE_CONFIG", action: "mask" },
+    ] } } } : {}),
     ...(["replace", "replay"].includes(mode) ? { privacy } : {}),
     ...(mode === "malformed" ? { privacy: { defaults: { rules: [{ id: "bad", action: "mask", pattern: "(?=unsupported)" }] } } } : {}),
     ...(mode === "none" ? { captureContent: "none" } : {}),

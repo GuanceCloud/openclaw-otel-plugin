@@ -107,6 +107,7 @@ async function main() {
     "openclaw.plugin.json",
     "package.json",
     "README.md",
+    "docs/telemetry-privacy.md",
     "README_ZH.md",
     "LICENSE",
   ];

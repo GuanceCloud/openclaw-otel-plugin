@@ -13,6 +13,7 @@ test("standalone release retains plugin metadata without requiring bundled build
       openclaw: { extensions: ["./dist/index.cjs"] },
       dependencies: { "@opentelemetry/api": "^1.9.0" }, devDependencies: { esbuild: "^0.27.4" } };
     fs.writeFileSync(path.join(root, "package.json"), JSON.stringify(pkg));
+    fs.cpSync(new URL("../docs/telemetry-privacy.md", import.meta.url), path.join(root, "docs/telemetry-privacy.md"));
     fs.mkdirSync(path.join(root, "dist"));
     fs.writeFileSync(path.join(root, "dist/index.cjs"), "module.exports = {};\n");
     fs.mkdirSync(path.join(root, "scripts"));

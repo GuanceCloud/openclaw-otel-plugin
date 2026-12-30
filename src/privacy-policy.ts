@@ -12,6 +12,7 @@ type Rule = {
   id: string;
   enabled: boolean;
   action: Action;
+  category?: ContentCategory;
   path?: FieldPath;
   pattern?: RE2JS;
   matchKey?: boolean;
@@ -22,6 +23,7 @@ type Rule = {
 export type PrivacyPolicy = {
   closed?: boolean;
   invalid?: boolean;
+  diagnostic?: string;
   categories: Partial<Record<ContentCategory, boolean>>;
   rules: readonly Rule[];
 };
@@ -62,56 +64,64 @@ const builtins: readonly Rule[] = [
 ];
 const defaultPolicy: PrivacyPolicy = { categories: {}, rules: [] };
 
-function invalid(): never {
-  throw new Error("Invalid telemetry privacy policy");
+// Only use fixed schema keys and numeric indexes in diagnostics. In particular,
+// never propagate parser exceptions, rule IDs or arbitrary agent names.
+class PolicyError extends Error {}
+
+function invalid(path: string, message: string): never {
+  throw new PolicyError(`${path}: ${message}`);
 }
 
-function checkedObject(value: unknown, keys?: readonly string[]): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) invalid();
+function checkedObject(value: unknown, path: string, keys?: readonly string[]): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) invalid(path, "expected an object");
   const prototype = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) invalid();
-  const record = value as Record<string, unknown>;
-  if (Object.entries(record).some(([key, item]) => item === null || (keys && !keys.includes(key)))) invalid();
-  return record;
+  if (prototype !== Object.prototype && prototype !== null) invalid(path, "expected a plain object");
+  if (keys && Object.keys(value).some((key) => !keys.includes(key))) invalid(path, "unknown field");
+  return value as Record<string, unknown>;
 }
 
-function optionalString(value: unknown, limit: number): string | undefined {
+function optionalString(value: unknown, limit: number, path: string): string | undefined {
   if (value === undefined) return undefined;
-  if (typeof value !== "string" || value.length > limit) invalid();
+  if (typeof value !== "string" || value.length > limit) invalid(path, `expected a string of at most ${limit} characters`);
   return value;
 }
 
 const validLabel = (value: unknown): value is string =>
   typeof value === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(value);
 
-function mergeSection(policy: PrivacyPolicy, raw: unknown): PrivacyPolicy {
-  const section = checkedObject(raw, ["categories", "rules"]);
+function mergeSection(policy: PrivacyPolicy, raw: unknown, path: string): PrivacyPolicy {
+  const section = checkedObject(raw, path, ["categories", "rules"]);
   const flags = { ...policy.categories };
   if (section.categories !== undefined) {
-    for (const [name, value] of Object.entries(checkedObject(section.categories, categories))) {
-      if (typeof value !== "boolean") invalid();
+    for (const [name, value] of Object.entries(checkedObject(section.categories, `${path}.categories`, categories))) {
+      if (typeof value !== "boolean") invalid(`${path}.categories.${name}`, "expected a boolean");
       flags[name as ContentCategory] = value;
     }
   }
   if (section.rules === undefined) return { categories: flags, rules: policy.rules };
-  if (!Array.isArray(section.rules) || section.rules.length > 128) invalid();
+  if (!Array.isArray(section.rules) || section.rules.length > 128) invalid(`${path}.rules`, "expected an array of at most 128 rules");
   const inherited = new Map(policy.rules.map((rule) => [rule.id, rule]));
   const overrides = new Map<string, Rule>();
-  for (const value of section.rules) {
-    const raw = checkedObject(value, ["id", "enabled", "action", "fieldPath", "pattern", "replacement", "riskType"]);
-    const { id, enabled, action } = raw;
-    if (!validLabel(id) || overrides.has(id)) invalid();
-    if (enabled !== undefined && typeof enabled !== "boolean") invalid();
-    if (action !== undefined && action !== "keep" && action !== "mask" && action !== "replace" && action !== "drop") invalid();
-    const fieldPath = optionalString(raw.fieldPath, 256);
-    const pattern = optionalString(raw.pattern, 2048);
-    const replacement = optionalString(raw.replacement, 1024);
-    const riskType = optionalString(raw.riskType, 64);
-    if (riskType && !validLabel(riskType)) invalid();
+  for (const [index, value] of section.rules.entries()) {
+    const at = `${path}.rules[${index}]`;
+    const raw = checkedObject(value, at, ["id", "category", "enabled", "action", "fieldPath", "pattern", "replacement", "riskType"]);
+    const { id, enabled, action, category } = raw;
+    if (category !== undefined && !categories.includes(category as ContentCategory)) {
+      invalid(`${at}.category`, `use one of ${categories.join(", ")}`);
+    }
+    if (!validLabel(id) || overrides.has(id)) invalid(`${at}.id`, "expected a unique 1-64 character ASCII label");
+    if (enabled !== undefined && typeof enabled !== "boolean") invalid(`${at}.enabled`, "expected a boolean");
+    if (action !== undefined && action !== "keep" && action !== "mask" && action !== "replace" && action !== "drop") invalid(`${at}.action`, "use keep, mask, replace or drop");
+    const fieldPath = optionalString(raw.fieldPath, 256, `${at}.fieldPath`);
+    const pattern = optionalString(raw.pattern, 2048, `${at}.pattern`);
+    const replacement = optionalString(raw.replacement, 1024, `${at}.replacement`);
+    const riskType = optionalString(raw.riskType, 64, `${at}.riskType`);
+    if (riskType && !validLabel(riskType)) invalid(`${at}.riskType`, "expected a 1-64 character ASCII label");
 
     const base = inherited.get(id);
-    if (!base && action === undefined) invalid();
+    if (!base && action === undefined) invalid(`${at}.action`, "required unless inherited");
     const rule: Rule = base ? { ...base } : { id, enabled: true, action: "keep" };
+    if (category !== undefined) rule.category = category as ContentCategory;
     if (enabled !== undefined) rule.enabled = enabled;
     if (action !== undefined) {
       if (rule.preserveName && action !== rule.action) rule.replacement = undefined;
@@ -120,11 +130,15 @@ function mergeSection(policy: PrivacyPolicy, raw: unknown): PrivacyPolicy {
     }
     if (fieldPath !== undefined) {
       rule.path = fieldPath ? fieldPath.split(".") : undefined;
-      if (rule.path?.some((segment) => segment !== "*" && !validLabel(segment))) invalid();
+      if (rule.path?.some((segment) => segment !== "*" && !validLabel(segment))) invalid(`${at}.fieldPath`, "use dot-separated labels or * segments");
       if (rule.path) rule.matchKey = false;
     }
     if (pattern !== undefined) {
-      rule.pattern = pattern ? RE2JS.compile(pattern) : undefined;
+      try {
+        rule.pattern = pattern ? RE2JS.compile(pattern) : undefined;
+      } catch {
+        invalid(`${at}.pattern`, "invalid RE2 expression");
+      }
       rule.matchKey = false;
       rule.preserveName = undefined;
       rule.incompleteKey = false;
@@ -133,41 +147,46 @@ function mergeSection(policy: PrivacyPolicy, raw: unknown): PrivacyPolicy {
       rule.replacement = replacement;
       rule.preserveName = undefined;
     }
-    if (!rule.path && !rule.pattern && !rule.matchKey) invalid();
+    if (!rule.category && !rule.path && !rule.pattern && !rule.matchKey) {
+      invalid(at, "supply category, fieldPath or pattern");
+    }
     overrides.set(id, rule);
     inherited.delete(id);
   }
   const rules = [...overrides.values(), ...inherited.values()];
-  if (rules.length > 128) invalid();
+  if (rules.length > 128) invalid(`${path}.rules`, "too many effective rules");
   return { categories: flags, rules };
 }
 
 export function resolvePrivacyPolicy(raw: unknown, captureMode?: unknown): PrivacyPolicy {
-  if (captureMode === "none") return { ...defaultPolicy, closed: true };
-  if (captureMode !== undefined && captureMode !== "preview" && captureMode !== "full") {
-    return { ...defaultPolicy, closed: true, invalid: true };
+  const closed = captureMode === "none";
+  if (!closed && captureMode !== undefined && captureMode !== "preview" && captureMode !== "full") {
+    return { ...defaultPolicy, closed: true, invalid: true, diagnostic: "captureContent: use preview, full or none" };
   }
-  if (raw === undefined) return defaultPolicy;
+  if (raw === undefined) return closed ? { ...defaultPolicy, closed } : defaultPolicy;
   try {
-    const value = checkedObject(raw, ["defaults", "agents"]);
+    const value = checkedObject(raw, "privacy", ["defaults", "agents"]);
     // Legacy credential rules inherit enabled=true when explicitly configured.
     // OpenClaw has no implicit credential replacement. The opt-in rules
     // require enabled=true even when their other fields have been patched.
     const inherited = { categories: {}, rules: builtins };
-    const defaults = value.defaults === undefined ? inherited : mergeSection(inherited, value.defaults);
+    const defaults = value.defaults === undefined ? inherited : mergeSection(inherited, value.defaults, "privacy.defaults");
     let selected = defaults;
     if (value.agents !== undefined) {
-      for (const [name, section] of Object.entries(checkedObject(value.agents))) {
-        const override = mergeSection(defaults, section);
+      const agents = checkedObject(value.agents, "privacy.agents");
+      for (const [index, name] of Object.keys(agents).sort().entries()) {
+        const override = mergeSection(defaults, agents[name], `privacy.agents[${index}]`);
         if (name === "openclaw") selected = override;
       }
     }
+    if (closed) return { ...defaultPolicy, closed };
     return {
       ...selected,
       rules: selected.rules.filter((rule) => rule.enabled && !inherited.rules.includes(rule)),
     };
-  } catch {
-    return { ...defaultPolicy, closed: true, invalid: true };
+  } catch (error) {
+    const diagnostic = error instanceof PolicyError ? error.message : "privacy: invalid policy";
+    return { ...defaultPolicy, closed: true, invalid: true, diagnostic };
   }
 }
 
@@ -245,11 +264,14 @@ function isAttachment(record: Record<string, unknown>): boolean {
     || (typeof record.mimeType === "string" && /^(?:image|audio|video)\//i.test(record.mimeType));
 }
 
-function allowsNestedContent(policy: PrivacyPolicy, value: Record<string, unknown>): boolean {
-  if (isAttachment(value) && !allowsContent(policy, "attachments")) return false;
-  const instruction = value.role === "system" || value.role === "developer"
-    || value.type === "system" || value.type === "developer" || value.type === "system_instruction";
-  return !instruction || allowsContent(policy, "systemInstructions");
+function sourceCategory(policy: PrivacyPolicy, value: unknown, parent: ContentCategory): ContentCategory | undefined {
+  if (!value || typeof value !== "object") return parent;
+  const record = value as Record<string, unknown>;
+  const instruction = record.role === "system" || record.role === "developer"
+    || record.type === "system" || record.type === "developer" || record.type === "system_instruction";
+  if (instruction && !allowsContent(policy, "systemInstructions")) return undefined;
+  if (isAttachment(record)) return "attachments";
+  return instruction ? "systemInstructions" : parent;
 }
 
 export function filterContent(
@@ -258,17 +280,30 @@ export function filterContent(
   value: unknown,
   path: string,
   aliases: readonly string[] = [],
-  options: { derived?: boolean; structured?: boolean } = {},
+  options: { derived?: boolean; structured?: boolean; alsoFrom?: ContentCategory } = {},
 ): unknown {
-  if (!allowsContent(policy, category) || value === undefined) return undefined;
+  if (!allowsContent(policy, category) || (options.alsoFrom && !allowsContent(policy, options.alsoFrom)) || value === undefined) return undefined;
   if (!hasContentPolicy(policy)) return value;
   let nodes = 0;
   let chars = 0;
-  const walk = (current: unknown, paths: readonly FieldPath[], key: string, depth: number): unknown => {
+  const walk = (current: unknown, paths: readonly FieldPath[], key: string, depth: number, parent: ContentCategory): unknown => {
     if (++nodes > MAX_NODES || depth > 32) return undefined;
-    if (current && typeof current === "object"
-      && !allowsNestedContent(policy, current as Record<string, unknown>)) return undefined;
-    const rules = policy.rules.filter((rule) => selected(rule, paths, key, options.derived === true));
+    let parsed: object | undefined;
+    if (typeof current === "string") {
+      chars += current.length;
+      if (chars > MAX_INPUT_CHARS) return undefined;
+      if (options.structured && /^\s*[\[{]/.test(current)) {
+        try {
+          parsed = JSON.parse(current);
+        } catch {
+          // A string that merely resembles JSON still receives text rules.
+        }
+      }
+    }
+    const source = sourceCategory(policy, parsed ?? current, parent);
+    if (!source || !allowsContent(policy, source)) return undefined;
+    const rules = policy.rules.filter((rule) => (!rule.category || rule.category === source || rule.category === options.alsoFrom)
+      && selected(rule, paths, key, options.derived === true));
     const whole = rules.find((rule) => !rule.pattern);
     if (whole && whole.action !== "keep") {
       if (whole.action === "drop") return undefined;
@@ -276,47 +311,37 @@ export function filterContent(
     }
 
     if (typeof current === "string") {
-      chars += current.length;
-      if (chars > MAX_INPUT_CHARS) return undefined;
-      if (options.structured && /^\s*[\[{]/.test(current)) {
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(current);
-        } catch {
-          // A string that merely resembles JSON still receives text rules.
+      if (parsed !== undefined) {
+        // Unscoped patterns still run on decoded children. Scoped patterns
+        // also inspect the original text at the selected field path.
+        const scoped = whole ? [] : rules.filter((rule) => rule.path && rule.pattern);
+        const original = scoped.length ? stripAnsiEscapeCodes(current) : current;
+        const edits = findTextEdits(original, scoped);
+        if (!edits) return undefined;
+        if (edits.length === 1 && edits[0].start === 0 && edits[0].end === original.length) {
+          return applyTextEdits(original, edits);
         }
-        if (parsed !== undefined) {
-          // Unscoped patterns still run on decoded children. Scoped patterns
-          // also inspect the original text at the selected field path.
-          const scoped = whole ? [] : rules.filter((rule) => rule.path && rule.pattern);
-          const original = scoped.length ? stripAnsiEscapeCodes(current) : current;
-          const edits = findTextEdits(original, scoped);
-          if (!edits) return undefined;
-          if (edits.length === 1 && edits[0].start === 0 && edits[0].end === original.length) {
-            return applyTextEdits(original, edits);
-          }
-          const filtered = walkObject(parsed as object, paths, depth);
-          if (filtered === undefined) return undefined;
-          const serialized = JSON.stringify(filtered);
-          if (serialized === JSON.stringify(parsed)) return edits.length ? applyTextEdits(original, edits) : current;
-          if (!edits.length) return serialized;
+        const filtered = walkObject(parsed, paths, depth, source);
+        if (filtered === undefined) return undefined;
+        const serialized = JSON.stringify(filtered);
+        if (serialized === JSON.stringify(parsed)) return edits.length ? applyTextEdits(original, edits) : current;
+        if (!edits.length) return serialized;
 
-          // If child filtering changes the original pattern matches, omit
-          // the field to enforce both policies and leave replacements intact.
-          const remaining = findTextEdits(serialized, scoped);
-          if (!remaining || remaining.length !== edits.length || edits.some((edit, index) => {
-            const next = remaining[index];
-            return edit.replacement !== next.replacement
-              || original.slice(edit.start, edit.end) !== serialized.slice(next.start, next.end);
-          })) return undefined;
-          return applyTextEdits(serialized, remaining);
-        }
+        // If child filtering changes the original pattern matches, omit
+        // the field to enforce both policies and leave replacements intact.
+        const remaining = findTextEdits(serialized, scoped);
+        if (!remaining || remaining.length !== edits.length || edits.some((edit, index) => {
+          const next = remaining[index];
+          return edit.replacement !== next.replacement
+            || original.slice(edit.start, edit.end) !== serialized.slice(next.start, next.end);
+        })) return undefined;
+        return applyTextEdits(serialized, remaining);
       }
       if (whole?.action === "keep") return current;
       const cleaned = stripAnsiEscapeCodes(current);
       return filterText(cleaned, rules);
     }
-    if (current && typeof current === "object") return walkObject(current, paths, depth);
+    if (current && typeof current === "object") return walkObject(current, paths, depth, source);
     if (current === null || typeof current === "number" || typeof current === "boolean") {
       if (whole || current === null) return current;
       const text = String(current);
@@ -325,18 +350,17 @@ export function filterContent(
     }
     return undefined;
   };
-  function walkObject(current: object, paths: readonly FieldPath[], depth: number): unknown {
+  function walkObject(current: object, paths: readonly FieldPath[], depth: number, source: ContentCategory): unknown {
     const entries = Object.entries(current);
     if (entries.length > MAX_NODES) return undefined;
-    if (!allowsNestedContent(policy, current as Record<string, unknown>)) return undefined;
     const filterChild = (key: string, value: unknown) =>
-      walk(value, paths.map((path) => [...path, key]), key, depth + 1);
+      walk(value, paths.map((path) => [...path, key]), key, depth + 1, source);
     if (Array.isArray(current)) return current.map((value, index) => filterChild(String(index), value) ?? null);
     return Object.fromEntries(entries.map(([key, value]) => [key, filterChild(key, value)])
       .filter(([, value]) => value !== undefined));
   }
   try {
-    return walk(value, [path, ...aliases].map((item) => item.split(".")), "", 0);
+    return walk(value, [path, ...aliases].map((item) => item.split(".")), "", 0, category);
   } catch {
     return undefined;
   }
