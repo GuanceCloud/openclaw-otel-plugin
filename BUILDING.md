@@ -79,7 +79,8 @@ npm run pack:release
 
 打包内容包括：
 
-- `dist/`
+- `dist/` (includes the standalone `check-privacy.cjs` validator)
+- `docs/telemetry-privacy.md`
 - `openclaw.plugin.json`
 - `package.json`
 - `README.md`

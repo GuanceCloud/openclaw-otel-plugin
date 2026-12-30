@@ -13,6 +13,7 @@ function fixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-install-download-"));
   const source = path.join(root, "source"), bin = path.join(root, "bin");
   fs.mkdirSync(path.join(source, "scripts"), { recursive: true });
+  fs.cpSync(new URL("../docs/telemetry-privacy.md", import.meta.url), path.join(source, "docs/telemetry-privacy.md"));
   fs.mkdirSync(path.join(source, "dist")); fs.mkdirSync(bin);
   fs.writeFileSync(path.join(source, "dist/index.cjs"), "module.exports = {};\n");
   fs.writeFileSync(path.join(source, "package.json"), JSON.stringify({ name: "openclaw-otel-plugin", version,
@@ -113,7 +114,7 @@ test("upgrading a packaged plugin retains its privacy policy and capture mode", 
     plugin.captureContent = "none";
     plugin.privacy = {
       defaults: { rules: [{ id: "email-address", enabled: true }] },
-      agents: { openclaw: { categories: { toolArguments: false } } },
+      agents: { openclaw: { categories: { toolArguments: false }, rules: [{ id: "email-address", category: "userInput" }] } },
     };
     fs.writeFileSync(f.config, JSON.stringify(config));
     const upgraded = f.run(f.env.FIXTURE_ARCHIVE, {}, true, true);

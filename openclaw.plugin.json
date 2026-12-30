@@ -14,7 +14,7 @@
         "description": "Disable content with none, keep existing preview sizes with preview, or increase captured text limits with full."
       },
       "privacy": {
-        "description": "Telemetry content policy. The plugin validates it at runtime and suppresses content if it is malformed."
+        "description": "Use defaults and agents.openclaw with categories and rules. Optional rule selectors category (userInput, assistantOutput, toolArguments, toolResults, systemInstructions or attachments), fieldPath and pattern must all match. Runtime validation suppresses content on errors while retaining metrics."
       },
       "endpoint": {
         "type": "string"

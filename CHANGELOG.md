@@ -2,6 +2,11 @@
 
 Current work is recorded by calendar day. Historical entries before the current day are backfilled by week.
 
+## 2026-12-30
+
+- Scope privacy rules by source category across live events, replay, tool JSON and diagnostics. Validate policies offline with the bundled `dist/check-privacy.cjs` and report invalid settings without printing their values.
+- Omit collector URLs from startup and export logs.
+
 ## 2026-12-10
 
 Release: `v0.8.3` (stable).

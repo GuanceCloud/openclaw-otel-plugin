@@ -193,7 +193,6 @@ function withExportLogging<T extends { export: (items: any, callback: (result: a
   exporter: T,
   options: {
     signal: "trace" | "metric" | "log";
-    url: string;
     logger?: OtelLogger;
     tracePayloadDebug?: TracePayloadDebugOptions;
     content?: ContentProjection;
@@ -209,7 +208,7 @@ function withExportLogging<T extends { export: (items: any, callback: (result: a
     try {
       originalExport(items, (result: any) => {
         const durationMs = Date.now() - startedAt;
-        const suffix = ` -> ${options.url} (${durationMs}ms${
+        const suffix = ` (${durationMs}ms${
           itemCount === undefined ? "" : `, items=${itemCount}`
         })`;
         if (result?.code === 0) {
@@ -237,7 +236,7 @@ function withExportLogging<T extends { export: (items: any, callback: (result: a
     } catch (error) {
       const durationMs = Date.now() - startedAt;
       options.logger?.error?.(
-        `[otel-plugin] ${options.signal} export failed before callback -> ${options.url} (${durationMs}ms): ${
+        `[otel-plugin] ${options.signal} export failed before callback (${durationMs}ms): ${
           options.content?.active ? "collector request failed" : formatExportError(error)
         }`,
       );
@@ -419,7 +418,6 @@ export async function startOtelBootstrap(
   }), {
     signal: "trace",
     content,
-    url: traceUrl,
     logger,
     tracePayloadDebug: {
       enabled: config.tracePayloadDebugEnabled,
@@ -431,7 +429,6 @@ export async function startOtelBootstrap(
   }), {
     signal: "metric",
     content,
-    url: metricUrl,
     logger,
   });
   const logExporter = config.logsEnabled
@@ -441,7 +438,6 @@ export async function startOtelBootstrap(
       }), {
         signal: "log",
         content,
-        url: logsUrl,
         logger,
       })
     : undefined;

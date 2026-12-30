@@ -1228,12 +1228,11 @@ export function createSessionSnapshotStore(
           });
           currentRunCursorTs = resolveEnvelopeTimestamp(line.timestamp, message.timestamp) ?? currentRunCursorTs;
           const resultPreview = content.valuePreview(safeResult);
-          const argsPreview = content.valuePreview(content.active ? existing?.projection?.args : existing?.args);
+          const args = content.active ? existing?.projection?.args : existing?.args;
           currentRunInputPreview = content.clip([
             currentRunInputPreview,
-            content.previewFragment(argsPreview ? `${toolName}(${argsPreview})`
-              : content.allows("toolArguments") ? toolName : undefined, "toolArguments"),
-            content.previewFragment(resultPreview ? `${toolName} result: ${resultPreview}` : undefined, "toolResults"),
+            content.toolInputFragment(toolName, args, "toolArguments"),
+            content.toolInputFragment(toolName, safeResult, "toolResults"),
           ].filter((value): value is string => Boolean(value)).join("\n"));
           if (rawResult !== undefined) {
             currentRunInputMessages.push({

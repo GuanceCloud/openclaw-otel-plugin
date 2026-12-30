@@ -30,6 +30,9 @@ const outputMessages = "gen_ai.output.messages";
 
 export function createContentProjection(policy: PrivacyPolicy = { categories: {}, rules: [] }, full = false) {
   const active = hasContentPolicy(policy);
+  // A serialized message list can mix user, assistant and tool parts.
+  // Only legacy, unscoped container selectors can act on the entire list.
+  const containerPolicy = { ...policy, categories: {}, rules: policy.rules.filter((rule) => !rule.category) };
   const previewLimit = full ? 20_000 : undefined;
   const clip = (value?: string) => clipPreview(value, previewLimit);
   const valuePreview = (value: unknown) => clipValuePreview(value, previewLimit);
@@ -69,6 +72,17 @@ export function createContentProjection(policy: PrivacyPolicy = { categories: {}
     return typeof filtered === "string" ? filtered : undefined;
   };
 
+  // A preview-only pattern can straddle the tool value's clip boundary.
+  // Compose each source separately, then clip the combined input preview.
+  const toolInputFragment = (name: string, value: unknown, category: "toolArguments" | "toolResults") => {
+    if (!allows(category)) return undefined;
+    const body = active ? clipValuePreview(value, Infinity) : valuePreview(value);
+    const fragment = category === "toolArguments"
+      ? body ? `${name}(${body})` : name
+      : body ? `${name} result: ${body}` : undefined;
+    return previewFragment(fragment, category);
+  };
+
   const diagnostic = (value: unknown, path: string, derived = false) => {
     const result = filterContent(policy, "toolResults", value, path,
       derived ? [] : ["error", "status.message", "exception.message", "gen_ai.tool.call.result"], { derived });
@@ -83,10 +97,9 @@ export function createContentProjection(policy: PrivacyPolicy = { categories: {}
       } else if (skillDescriptions.has(key)) {
         output[key] = text(value, "systemInstructions", "gen_ai.skill.description", ["skill.description"]);
       } else if (skillPaths.has(key)) {
-        if (allows("toolArguments")) {
-          output[key] = text(value, "systemInstructions", "gen_ai.skill.path",
-            ["skill.path", "gen_ai.tool.call.arguments", "gen_ai.tool.call.arguments.path", "gen_ai.tool.call.arguments.command"]);
-        }
+        output[key] = filterContent(policy, "systemInstructions", value, "gen_ai.skill.path",
+          ["skill.path", "gen_ai.tool.call.arguments", "gen_ai.tool.call.arguments.path", "gen_ai.tool.call.arguments.command"],
+          { alsoFrom: "toolArguments" });
       } else if (toolArguments.has(key) || toolResults.has(key)) {
         const category = toolArguments.has(key) ? "toolArguments" : "toolResults";
         if (allows(category)) output[key] = value;
@@ -107,7 +120,6 @@ export function createContentProjection(policy: PrivacyPolicy = { categories: {}
         // The message source already projected the typed parts. A selector
         // for the outer attribute can still remove or replace the container.
         const category = key === inputMessages ? "userInput" : "assistantOutput";
-        const containerPolicy = { ...policy, categories: {} };
         output[key] = filterContent(containerPolicy, category, value, key, [], { derived: true });
       } else {
         output[key] = value;
@@ -118,7 +130,7 @@ export function createContentProjection(policy: PrivacyPolicy = { categories: {}
 
   return {
     active, allows, clip, valuePreview, previewLimit, text, user, assistant, snapshotAssistant, snapshotReasoning,
-    toolArgs, toolResult, previewFragment, diagnostic, attributes,
+    toolArgs, toolResult, previewFragment, toolInputFragment, diagnostic, attributes,
   };
 }
 

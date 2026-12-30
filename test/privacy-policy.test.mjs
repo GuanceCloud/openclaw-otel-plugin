@@ -132,3 +132,58 @@ test("configured credential rules retain header names and mask complete and inco
   assert.equal(filter(policy, text),
     "Authorization: [REDACTED]\npassword=[REDACTED]\n[REDACTED]\n[REDACTED PRIVATE KEY]\nvisible\n[REDACTED PRIVATE KEY]");
 });
+
+test("category, inherited selectors and literal edits apply before either clip limit", () => {
+  const rule = { id: "digits", category: "userInput", pattern: "\\b[0-9]{12}\\b", action: "replace", replacement: "$1" };
+  const defaults = { rules: [{ ...rule, enabled: false }] };
+  const override = { id: rule.id, fieldPath: "gen_ai.input.messages.*.parts.0.content" };
+  const resolve = () => resolvePrivacyPolicy({ defaults, agents: { openclaw: { rules: [override] } } });
+  const input = "number 123456789012";
+  assert.equal(createContentProjection(resolve()).user(input), input);
+  override.enabled = true;
+  const policy = resolve();
+  assert.equal(filter(policy, input), input);
+  assert.equal(filterContent(policy, "assistantOutput", input, "gen_ai.input.messages.1.parts.0.content"), input);
+  for (const limit of [1200, 20000]) {
+    const prefix = "x".repeat(limit - 10);
+    assert.equal(createContentProjection(policy, limit === 20000).user(prefix + input), prefix + "number $1");
+  }
+  override.category = "assistantOutput";
+  assert.equal(filterContent(resolve(), "assistantOutput", input, "gen_ai.input.messages.1.parts.0.content"), "number $1");
+  assert.equal(createContentProjection(resolve()).user(input), input);
+});
+
+test("typed sources override their parent in objects and JSON text, with both gates enforced", () => {
+  const defaults = { rules: [
+    { id: "image", category: "attachments", pattern: "123", action: "mask" },
+    { id: "system", category: "systemInstructions", action: "drop" },
+    { id: "result", category: "toolResults", pattern: "123", action: "replace", replacement: "ok" },
+  ] };
+  const image = { type: "image", data: "123" };
+  const blocks = [image, { type: "text", text: "123" }, { role: "developer", content: "123" }];
+  const expected = [{ type: "image", data: "[REDACTED]" }, { type: "text", text: "ok" }, null];
+  const result = (value, categories = {}) => filterToolValue(resolvePrivacyPolicy({
+    defaults: { ...defaults, categories },
+  }), "toolResults", value);
+  assert.deepEqual(result(blocks), expected);
+  assert.deepEqual(JSON.parse(result(JSON.stringify(blocks))), expected);
+  assert.deepEqual(JSON.parse(result(JSON.stringify(image))), expected[0]);
+  assert.equal(result(JSON.stringify(image), { attachments: false }), undefined);
+  assert.equal(result(blocks, { toolResults: false }), undefined);
+});
+
+test("category-only actions and overrides retain provenance in derived fields", () => {
+  const projection = createContentProjection(policyFor([
+    { id: "reply", category: "assistantOutput", action: "drop" },
+    { id: "args", category: "toolArguments", pattern: "PRIVATE", action: "mask" },
+    { id: "preview", category: "toolResults", fieldPath: "input_preview", pattern: "123", action: "mask" },
+  ]));
+  assert.equal(projection.assistant("text"), undefined);
+  assert.equal(projection.previewFragment("123", "toolArguments"), "123");
+  assert.equal(projection.previewFragment("123", "toolResults"), "[REDACTED]");
+  const long = "x".repeat(1199) + "123";
+  assert.equal(projection.toolInputFragment("exec", long, "toolResults"), "exec result: " + "x".repeat(1199) + "[REDACTED]");
+  assert.deepEqual(projection.attributes({ "skill.path": "/PRIVATE", "skill.description": "PRIVATE" }),
+    { "skill.path": "/[REDACTED]", "skill.description": "PRIVATE" });
+  assert.deepEqual(projection.toolArgs({ command: "echo PRIVATE" }), { command: "echo [REDACTED]" });
+});
